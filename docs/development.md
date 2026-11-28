@@ -27,6 +27,31 @@ uv run python -m desktop_app.platform.macos.client ping
 
 `ping` проверяет responsiveness/availability и не добавляет перевод в history. Diagnostic `translate` действительно запускает pipeline и может писать историю выбранного профиля — не использовать его как read-only healthcheck. Socket node не доказывает живого listener.
 
+### Локальная установка и откат macOS
+
+Из корня репозитория, в обычной графической сессии macOS и без `sudo`:
+
+```bash
+make macos-dev-install
+make macos-dev-rollback
+```
+
+`make macos-dev-install` собирает полный ad-hoc `Translator.app` штатным builder. Команда проверяет подпись и оба встроенных launcher в изолированных профилях, штатно завершает запущенный `/Applications/Translator.app` и сохраняет проверенную копию прежней сборки в `/Applications/.translator-dev-install/previous.app`. Подмена bundle атомарна. После запуска из `/Applications` команда ждёт совместимый `ping` от дочернего backend именно нового процесса приложения. Если проверка после подмены завершается ошибкой, команда пробует вернуть прежний bundle и снова открыть его, если он был запущен.
+
+`make macos-dev-rollback` проверяет сохранённую сборку, меняет её местами с установленной и повторяет проверку запуска. Повторный откат возвращает сборку, которая была установлена до первого отката. После первой установки на пустое место резервной сборки ещё нет. Если автоматический возврат остановился, команда сообщает расположение сохранённых файлов. После штатного выхода из Translator сохранённую сборку можно вернуть командой отката.
+
+History, настройки и SQLite остаются в штатном пользовательском профиле. Команда сообщает об изменении подписи и пытается прочитать состояние Accessibility из журнала запущенного Translator. Если macOS требует повторного разрешения, включите Translator вручную в **Системные настройки → Конфиденциальность и безопасность → Универсальный доступ**. Записи TCC установщик не сбрасывает.
+
+Для проверки цикла используйте приватный каталог в `/tmp`. В примере первая установка берёт полный уже собранный bundle, вторая запускает обычный builder и сохраняет предыдущую сборку. Runtime проверяется в изолированных профилях, GUI в staging не запускается.
+
+```bash
+stage=$(mktemp -d /tmp/translator-dev.XXXXXX)
+make macos-app
+uv run --frozen python -m scripts.macos_dev_install install --stage-dir "$stage" --app dist/Translator.app
+uv run --frozen python -m scripts.macos_dev_install install --stage-dir "$stage"
+uv run --frozen python -m scripts.macos_dev_install rollback --stage-dir "$stage"
+```
+
 ## Linux/GNOME: сохранённая поддержка
 
 GNOME installer/runtime относится к Linux artifact и systemd/D-Bus адаптеру; текущий Presentation Layer не обещает дополнительную проверку Linux desktop. Сценарий: выделение → configured hotkey/desktop invocation → popup. Актуальные release assets и проверка SHA256 обязательны, macOS DMG нельзя использовать как Linux installer.
