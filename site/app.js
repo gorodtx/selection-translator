@@ -2,8 +2,6 @@ import {media} from './media.js';
 
 const video = document.querySelector('#demo-video');
 const empty = document.querySelector('#video-empty');
-const message = document.querySelector('#video-message');
-const detail = document.querySelector('#video-detail');
 const caption = document.querySelector('#demo-caption');
 const logo = document.querySelector('#logo');
 const logoDark = document.querySelector('#logo-dark');
@@ -19,7 +17,6 @@ const logoDarkUrl = asset(media.logoDark);
 if (logoDarkUrl) logoDark.srcset = logoDarkUrl;
 const videoUrl = asset(media.video);
 if (videoUrl) {
-  video.src = videoUrl;
   const posterUrl = asset(media.poster);
   if (posterUrl) video.poster = posterUrl;
   const captionsUrl = asset(media.captions);
@@ -28,14 +25,16 @@ if (videoUrl) {
     track.kind = 'captions'; track.srclang = 'ru'; track.label = 'Русские субтитры'; track.src = captionsUrl;
     video.append(track);
   }
+  video.addEventListener('error', () => {
+    const moveFocus = video.matches(':focus-within');
+    video.hidden = true;
+    empty.hidden = false;
+    caption.hidden = true;
+    if (moveFocus) empty.focus();
+  });
+  video.src = videoUrl;
   video.hidden = false;
   empty.hidden = true;
-  caption.textContent = 'Настоящая запись приложения. Нажмите воспроизведение.';
-  video.addEventListener('error', () => {
-    video.hidden = true; empty.hidden = false;
-    message.textContent = 'Видео пока недоступно.';
-    detail.textContent = 'Попробуйте позже. Скачать приложение можно ниже.';
-    caption.textContent = 'Не удалось загрузить запись приложения.';
-  });
+  caption.hidden = false;
 }
 // No autoplay, loops, provider requests, generated frames or background timers.

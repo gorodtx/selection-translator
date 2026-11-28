@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="description" content="Translator для macOS и Linux. Выделите английский текст и получите русский перевод рядом. Apple Silicon, macOS 26+.">
   <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
   <title>Translator — перевод под курсором</title>
   <link rel="icon" href="assets/favicon.svg" type="image/svg+xml" sizes="any">
   <link rel="icon" href="assets/favicon.ico" sizes="16x16 32x32">
@@ -18,26 +19,32 @@
     <a class="brand" href="./"><picture><source id="logo-dark" srcset="assets/logo-dark-small.svg" media="(prefers-color-scheme: dark)"><img id="logo" src="assets/icon.png" alt="" width="32" height="32"></picture><span>Translator</span></a>
     <a class="documentation" href="https://github.com/gorodtx/selection_translator_anki/blob/mac/docs/macos.md">Документация <span aria-hidden="true">↗</span></a>
   </header>
-  <main class="wrap" id="main" tabindex="-1">
+  <main class="wrap" id="main" tabindex="-1" data-release="v0.3.1-rc.2" data-channel="prerelease">
     <div class="hero">
-      <p class="eyebrow">АНГЛИЙСКИЙ → РУССКИЙ · MACOS И LINUX</p>
+      <p class="eyebrow">АНГЛИЙСКИЙ → РУССКИЙ</p>
       <h1>Перевод под курсором.</h1>
       <p class="intro">Выделите английский текст. Получите русский перевод.</p>
+      <div class="download">
+        <a class="button" data-download="macos" href="https://github.com/gorodtx/selection_translator_anki/releases/download/v0.3.1-rc.2/Translator-0.3.1-macos-arm64.dmg" aria-describedby="mac-download-details">Скачать для Mac <span aria-hidden="true">↓</span></a>
+        <p class="platform" id="mac-download-details">
+          <span>Apple Silicon · macOS 26+</span>
+          <span>Предварительный выпуск 0.3.1-rc.2 (332) · 27,40 МБ</span>
+        </p>
+      </div>
     </div>
     <figure class="demo" aria-label="Демонстрация Translator">
       <div class="video-frame">
-        <video id="demo-video" controls playsinline preload="metadata" hidden aria-label="Настоящая демонстрация Translator"></video>
-        <a id="video-empty" class="video-empty" href="https://github.com/gorodtx/selection_translator_anki/releases/download/v0.3.1-rc.2/Translator-0.3.1-macos-arm64.dmg" aria-label="Скачать Translator для Mac; видео недоступно">
-          <p id="video-message">Демонстрация приложения</p>
-          <span id="video-detail">Если запись недоступна, скачайте Translator ниже.</span>
+        <video id="demo-video" controls playsinline preload="metadata" hidden aria-label="Как работает Translator"></video>
+        <a id="video-empty" class="video-empty" data-download="macos" href="https://github.com/gorodtx/selection_translator_anki/releases/download/v0.3.1-rc.2/Translator-0.3.1-macos-arm64.dmg">
+          <span>Видео недоступно.</span>
+          <strong>Скачать Translator для Mac <span aria-hidden="true">↓</span></strong>
         </a>
       </div>
-      <figcaption><span id="demo-caption"></span> <a href="https://github.com/gorodtx/selection_translator_anki/releases/download/v0.3.1-rc.2/Translator-0.3.1-macos-arm64.dmg">Установить Translator <span aria-hidden="true">↗</span></a></figcaption>
+      <figcaption>
+        <span id="demo-caption" hidden>Демонстрация приложения</span>
+        <a data-download="macos" href="https://github.com/gorodtx/selection_translator_anki/releases/download/v0.3.1-rc.2/Translator-0.3.1-macos-arm64.dmg">Скачать DMG <span aria-hidden="true">↓</span></a>
+      </figcaption>
     </figure>
-    <section class="download" aria-label="Скачать Translator">
-      <a class="button" href="https://github.com/gorodtx/selection_translator_anki/releases/download/v0.3.1-rc.2/Translator-0.3.1-macos-arm64.dmg">🍎 Скачать для Mac <span aria-hidden="true">↓</span></a>
-      <p class="platform">Apple Silicon · macOS 26+ · 0.3.1-rc.2 (332) · 27,40 МБ</p>
-    </section>
     <section class="technologies" aria-labelledby="technologies-title">
       <h2 id="technologies-title">Технологии</h2>
       <div class="badges">
