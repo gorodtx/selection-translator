@@ -40,6 +40,7 @@ from desktop_app.infrastructure.anki.templates import (
 )
 from desktop_app.infrastructure.services.runtime import AsyncRuntime
 from desktop_app.platform.macos.ipc.protocol import (
+    anki_decision_from_json,
     field_list_to_json,
     model_list_to_json,
 )
@@ -191,6 +192,55 @@ def test_add_then_duplicate_then_merge_and_image(
     actions = [action for action, _ in server.state.calls]
     assert "storeMediaFile" in actions
     assert "updateNoteFields" in actions
+
+
+def test_manual_values_in_the_existing_ipc_decision_create_and_merge_one_example(
+    anki: tuple[FakeAnkiConnect, AnkiFlow],
+) -> None:
+    server, flow = anki
+    server.state.models[DEFAULT_MODEL_NAME] = list(DEFAULT_MODEL_FIELDS)
+    config = AnkiConfig(deck="English", model=DEFAULT_MODEL_NAME, fields=FIELDS)
+    result = _result()
+    preview = _wait(flow.prepare_upsert(config, "bank", result)).preview
+    assert preview is not None
+    example = "The bank was quiet. — My own usage note."
+    decision = anki_decision_from_json(
+        {
+            "create_new": True,
+            "selected_translations": ["отмель"],
+            "selected_definitions_en": ["A manually entered definition"],
+            "selected_examples_en": [example],
+        }
+    )
+    assert (
+        _wait(flow.apply_upsert(config, "bank", preview, decision)).outcome
+        is AnkiOutcome.SUCCESS
+    )
+    note = next(iter(server.state.notes.values()))
+    assert note.fields["translation"] == "отмель"
+    assert "A manually entered definition" in note.fields["definitions_en"]
+    assert note.fields["example_en"] == (
+        'The <mark class="hl">bank</mark> was quiet. — My own usage note.'
+    )
+
+    update = anki_decision_from_json(
+        {
+            "target_note_ids": [note.note_id],
+            "examples_action": AnkiFieldAction.MERGE_UNIQUE_SELECTED.value,
+            "selected_examples_en": [example, "Another sentence. — Another note."],
+        }
+    )
+    for outcome in (AnkiOutcome.UPDATED, AnkiOutcome.UNCHANGED):
+        refreshed = _wait(flow.prepare_upsert(config, "bank", result)).preview
+        assert refreshed is not None
+        assert (
+            _wait(flow.apply_upsert(config, "bank", refreshed, update)).outcome
+            is outcome
+        )
+    assert note.fields["example_en"].split("<br>") == [
+        'The <mark class="hl">bank</mark> was quiet. — My own usage note.',
+        "Another sentence. — Another note.",
+    ]
 
 
 def test_unavailable_backend_is_reported_not_raised(tmp_path: Path) -> None:
