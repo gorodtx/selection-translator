@@ -133,8 +133,17 @@ TRANSLATIONS: dict[str, Entry] = {
             ],
         },
     ),
+    "set": Entry(
+        translation="набор; ставить",
+        definitions=[
+            f"Dictionary sense {number}, with example text to reach the panel's scroll cap."
+            for number in range(1, 25)
+        ],
+        examples=["She set a glass on the table.", "The alarm is set for six."],
+    ),
 }
 DEFAULT = Entry(translation="перевод недоступен в моке")
+ANKI_FIELDS = ["Word", "Translation", "Example", "Definitions", "Image"]
 
 
 def view_state(text: str, *, loading: bool, final: bool, entry_id: int | None) -> Json:
@@ -159,14 +168,16 @@ def view_state(text: str, *, loading: bool, final: bool, entry_id: int | None) -
 
 
 class Backend:
-    """Session state shared by every connection (the real daemon is single-session too)."""
+    """Translation state for a legacy client or one scoped window."""
 
-    def __init__(self, *, fail_anki: bool) -> None:
+    def __init__(self, *, fail_anki: bool, shared: Backend | None = None) -> None:
         self.fail_anki = fail_anki
+        self.shared = self if shared is None else shared
         self.request_id = 0
         self.entry_id = 0
+        self.history_sequence = 0
         self.current = ""
-        self.history: list[Json] = []
+        self.history: list[Json] = [] if shared is None else shared.history
         self.deck = "Vocabulary"
         self.clients: list[socket.socket] = []
         self.lock = threading.Lock()
@@ -200,11 +211,14 @@ class Backend:
         return handler(params)
 
     def do_ping(self, _: Json) -> Json:
+        capabilities = {"history_persistence": True}
+        if self.shared is not self:
+            capabilities["window_session"] = True
         return {
             "version": BACKEND_VERSION,
             "protocol": PROTOCOL_VERSION,
             # Simulated contract for UI fixtures; this stand-in is not durable-history proof.
-            "capabilities": {"history_persistence": True},
+            "capabilities": capabilities,
             "pid": os.getpid(),
             "platform": "darwin",
             "db": {
@@ -219,24 +233,31 @@ class Backend:
     def do_translate(self, params: Json) -> Json:
         text = str(params.get("text", ""))
         self.request_id += 1
-        self.entry_id += 1
+        with self.shared.lock:
+            self.shared.history_sequence += 1
+            self.entry_id = self.shared.history_sequence
         self.current = text
         state = view_state(text, loading=True, final=False, entry_id=self.entry_id)
         threading.Thread(
-            target=self._finish_translation, args=(text, self.entry_id), daemon=True
+            target=self._finish_translation,
+            args=(text, self.entry_id, self.request_id),
+            daemon=True,
         ).start()
         return {"request_id": self.request_id, "state": state}
 
-    def _finish_translation(self, text: str, entry_id: int) -> None:
+    def _finish_translation(self, text: str, entry_id: int, request_id: int) -> None:
         time.sleep(0.15)
+        if request_id != self.request_id:
+            return
         partial = view_state(text, loading=True, final=False, entry_id=entry_id)
         gloss = TRANSLATIONS.get(text.strip().lower(), DEFAULT).translation
         partial["translation"] = gloss.replace("; ", ";\n")
         partial["translation_raw"] = gloss
         self.emit_translation("partial", partial)
         time.sleep(0.5)
+        if request_id != self.request_id:
+            return
         final = view_state(text, loading=False, final=True, entry_id=entry_id)
-        self.emit_translation("final", final)
         self.history.insert(
             0,
             {
@@ -250,11 +271,10 @@ class Backend:
                 ],
             },
         )
-        self.broadcast(
-            "notification", {"message": "Translation ready.", "level": "success"}
-        )
+        self.emit_translation("final", final)
 
     def do_cancel(self, _: Json) -> Json:
+        self.request_id += 1
         return {}
 
     do_close = do_cancel
@@ -271,6 +291,7 @@ class Backend:
         if item is None:
             raise LookupError("no_active_entry")
         self.request_id += 1
+        self.entry_id = entry_id
         self.current = _text(item["text"])
         return {
             "request_id": self.request_id,
@@ -310,6 +331,13 @@ class Backend:
         if self.fail_anki:
             return {"decks": [], "error": "AnkiConnect is not reachable."}
         return {"decks": ["Default", "Vocabulary", "English::Verbs"], "error": None}
+
+    def do_anki_model_fields(self, _: Json) -> Json:
+        return (
+            {"fields": ANKI_FIELDS}
+            if not self.fail_anki
+            else {"error": "AnkiConnect is not reachable."}
+        )
 
     def do_anki_select_deck(self, params: Json) -> Json:
         self.deck = str(params.get("deck", ""))
@@ -358,13 +386,7 @@ class Backend:
                         "image": None,
                     }
                 ],
-                "available_fields": [
-                    "Word",
-                    "Translation",
-                    "Example",
-                    "definitions_en",
-                    "image",
-                ],
+                "available_fields": ANKI_FIELDS,
             }
         }
 
@@ -387,8 +409,8 @@ class Backend:
                     "word": "Word",
                     "translation": "Translation",
                     "example_en": "Example",
-                    "definitions_en": "definitions_en",
-                    "image": "image",
+                    "definitions_en": "Definitions",
+                    "image": "Image",
                 },
             },
         }
@@ -416,6 +438,7 @@ class Handler(socketserver.BaseRequestHandler):
 
     def handle(self) -> None:
         client: socket.socket = self.request
+        self.session = self.backend
         with self.backend.lock:
             self.backend.clients.append(client)
         buffer = b""
@@ -432,6 +455,8 @@ class Handler(socketserver.BaseRequestHandler):
         except OSError:
             return
         finally:
+            if self.session is not self.backend:
+                self.session.do_cancel({})
             with self.backend.lock:
                 if client in self.backend.clients:
                     self.backend.clients.remove(client)
@@ -459,7 +484,18 @@ class Handler(socketserver.BaseRequestHandler):
             )
             return
         try:
-            result = self.backend.handle(method, params)
+            if (
+                method == "ping"
+                and params.get("window_session") is True
+                and self.session is self.backend
+            ):
+                self.session = Backend(
+                    fail_anki=self.backend.fail_anki, shared=self.backend
+                )
+                self.session.clients.append(client)
+                with self.backend.lock:
+                    self.backend.clients.remove(client)
+            result = self.session.handle(method, params)
         except KeyError:
             self._send(
                 client,

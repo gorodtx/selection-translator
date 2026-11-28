@@ -160,6 +160,7 @@ private struct HistoryRow: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
         }
+        .textSelection(.enabled)
         .padding(.vertical, 3)
         .accessibilityElement(children: .combine)
     }

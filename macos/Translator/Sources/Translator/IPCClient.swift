@@ -5,8 +5,8 @@ import TranslatorCore
 /// NDJSON client for the Python backend over a Unix domain socket.
 ///
 /// One background thread owns the socket: it connects (retrying), reads frames, and feeds
-/// them back. Requests are written from the caller's thread under a lock and completed by
-/// `id`. Callbacks are delivered on the main actor, so the UI never marshals by hand.
+/// them back. The socket lock serializes writes and guards their descriptor. Events
+/// reach the main actor in wire order independently of the request continuations.
 final class IPCClient: @unchecked Sendable {
     enum ConnectionState: Equatable {
         case idle
@@ -22,6 +22,7 @@ final class IPCClient: @unchecked Sendable {
     static let requestTimeout: TimeInterval = 30
 
     private let socketPath: String
+    private let windowSession: Bool
     private let lock = NSLock()
     private var fd: Int32 = -1
     private var reader: Thread?
@@ -42,9 +43,10 @@ final class IPCClient: @unchecked Sendable {
         }
     }
 
-    init(socketPath: String, policy: ReconnectPolicy = ReconnectPolicy()) {
+    init(socketPath: String, policy: ReconnectPolicy = ReconnectPolicy(), windowSession: Bool = false) {
         self.socketPath = socketPath
         self.policy = policy
+        self.windowSession = windowSession
     }
 
     static func defaultSocketPath() -> String {
@@ -74,10 +76,9 @@ final class IPCClient: @unchecked Sendable {
     func stop() {
         lock.lock()
         stopping = true
-        let socket = fd
+        if fd >= 0 { Darwin.shutdown(fd, SHUT_RDWR) }
         fd = -1
         lock.unlock()
-        if socket >= 0 { Darwin.close(socket) }
         failAllPending(IPCError(code: "disconnected", message: "Client stopped."))
     }
 
@@ -107,10 +108,7 @@ final class IPCClient: @unchecked Sendable {
         let frame = try IPCFraming.request(id: id, method: method, params: params)
         return try await withCheckedThrowingContinuation { continuation in
             let key = String(id)
-            var resumed = false
             let finish: (Result<Data, Error>) -> Void = { result in
-                guard !resumed else { return }
-                resumed = true
                 continuation.resume(with: result)
             }
             lock.lock()
@@ -121,11 +119,12 @@ final class IPCClient: @unchecked Sendable {
                 return
             }
             pending[key] = finish
+            let written = Self.writeAll(socket, frame)
+            let failed = written ? nil : pending.removeValue(forKey: key)
+            if !written { Darwin.shutdown(socket, SHUT_RDWR) }
             lock.unlock()
-
-            if !Self.writeAll(socket, frame) {
-                lock.lock(); pending.removeValue(forKey: key); lock.unlock()
-                finish(.failure(IPCError(code: "write_failed", message: "Failed to write to backend.")))
+            if !written {
+                failed?(.failure(IPCError(code: "write_failed", message: "Failed to write to backend.")))
                 return
             }
             // Timeout guard so a wedged backend cannot leak continuations.
@@ -183,19 +182,22 @@ final class IPCClient: @unchecked Sendable {
                 // The backend takes seconds to start, so an expired burst means "not yet",
                 // never "never": keep waiting instead of killing the client for good.
                 state = .failed(policy.waitingMessage(socketPath: socketPath))
+                if windowSession { return }
                 continue
             }
-            let validation = Self.validateBackend(socket)
+            let validation = Self.validateBackend(socket, windowSession: windowSession)
             let validated: ValidatedConnection
             switch validation {
             case let .ready(connection): validated = connection
             case .incompatible:
                 Darwin.close(socket)
                 state = .failed(BackendCompatibility.failureMessage)
+                if windowSession { return }
                 continue
             case .unavailable:
                 Darwin.close(socket)
                 state = .failed(policy.waitingMessage(socketPath: socketPath))
+                if windowSession { return }
                 continue
             }
             round = 0
@@ -220,7 +222,7 @@ final class IPCClient: @unchecked Sendable {
             Darwin.close(socket)
             failAllPending(IPCError(code: "disconnected", message: "Backend connection closed."))
             emit(IPCEvent(name: IPCEventName.disconnected, payload: Data("{}".utf8)))
-            if wasStopping { return }
+            if wasStopping || windowSession { return }
             state = .idle
             Thread.sleep(forTimeInterval: policy.burstDelay)
         }
@@ -266,7 +268,7 @@ final class IPCClient: @unchecked Sendable {
 
     private func emit(_ event: IPCEvent) {
         guard let handler = onEvent else { return }
-        Task { @MainActor in handler(event) }
+        DispatchQueue.main.async { handler(event) }
     }
 
     private func failAllPending(_ error: Error) {
@@ -291,8 +293,9 @@ final class IPCClient: @unchecked Sendable {
     }
 
     /// No app request/event is exposed until this listener proves compatibility.
-    /// Preserve every initial event, including a partial frame following the reply.
-    private static func validateBackend(_ socket: Int32) -> Validation {
+    /// Preserve initial events for legacy clients. A window ignores broadcasts written
+    /// before the acknowledgement switched its socket to an isolated session.
+    private static func validateBackend(_ socket: Int32, windowSession: Bool) -> Validation {
         var timeout = timeval(tv_sec: 1, tv_usec: 0)
         let length = socklen_t(MemoryLayout<timeval>.size)
         guard setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, length) == 0,
@@ -302,16 +305,17 @@ final class IPCClient: @unchecked Sendable {
         defer {
             var blocking = timeval(tv_sec: 0, tv_usec: 0)
             _ = setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &blocking, length)
-            _ = setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &blocking, length)
         }
-        guard let request = try? IPCFraming.request(id: 0, method: IPCMethod.ping, params: [:]),
+        let params: [String: Any] = windowSession ? ["window_session": true] : [:]
+        guard let request = try? IPCFraming.request(id: 0, method: IPCMethod.ping, params: params),
               writeAll(socket, request) else { return .unavailable }
         var framer = LineFramer()
         var queued: [Data] = []
         var receivedBytes = 0
+        var receivedFrames = 0
         var chunk = [UInt8](repeating: 0, count: 16 * 1024)
         let deadline = Date().addingTimeInterval(3)
-        while Date() < deadline, receivedBytes < 262_144, queued.count < 1024 {
+        while Date() < deadline, receivedBytes < 262_144 {
             let count = chunk.withUnsafeMutableBytes { buffer in
                 Darwin.recv(socket, buffer.baseAddress, buffer.count, 0)
             }
@@ -321,17 +325,20 @@ final class IPCClient: @unchecked Sendable {
             guard receivedBytes <= 262_144 else { return .unavailable }
             var accepted = false
             for line in framer.append(Data(chunk.prefix(count))) {
+                receivedFrames += 1
+                guard receivedFrames < 1024 else { return .unavailable }
                 if let incoming = try? IPCFraming.parse(line: line),
                    case let .response(response) = incoming, response.id == "0" {
                     guard response.ok, let data = response.result,
                           let ping = try? IPCCoding.decoder.decode(BackendCompatibility.Ping.self, from: data),
-                          ping.isCompatible else { return .incompatible }
+                          ping.isCompatible,
+                          !windowSession || ping.capabilities["window_session"] == true
+                    else { return .incompatible }
                     accepted = true
-                } else {
+                } else if !windowSession || accepted {
                     queued.append(line)
                 }
             }
-            guard queued.count < 1024 else { return .unavailable }
             if accepted { return .ready(ValidatedConnection(framer: framer, queued: queued)) }
         }
         return .unavailable

@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import Future
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from desktop_app.application.anki_status import AnkiActionResult, AnkiStatus
 from desktop_app.application.dispatch import Dispatch
@@ -30,7 +30,7 @@ from desktop_app.application.view_state import (
     TranslationPresenter,
     TranslationViewState,
 )
-from desktop_app.config import AppConfig
+from desktop_app.config import AnkiConfig, AppConfig
 from desktop_app.infrastructure.anki import AnkiListResult
 from desktop_app.infrastructure.anki.templates import DEFAULT_MODEL_NAME
 from desktop_app.infrastructure.notifications import messages as notify_messages
@@ -87,6 +87,7 @@ class BackendSession:
         dispatch: Dispatch,
         emit: Emit,
         save_config: Callable[[AppConfig], None],
+        translation_users: dict[Future[TranslationResult], int] | None = None,
     ) -> None:
         self._services = services
         self._config = config
@@ -113,9 +114,26 @@ class BackendSession:
         self._state = TranslationState()
         self._presenter = TranslationPresenter()
         self._translation_future: Future[TranslationResult] | None = None
+        # The shared translation service can return the same Future for identical text.
+        # A session may cancel that job only after the last interested window leaves.
+        self._translation_users = {} if translation_users is None else translation_users
         self._examples_future: Future[ExampleRefreshResult] | None = None
-        self._pending_preview: AnkiUpsertPreview | None = None
+        self._pending_preview: tuple[AnkiUpsertPreview, AnkiConfig] | None = None
         self._anki_available = True
+
+    def for_window(self, emit: Emit) -> BackendSession:
+        return BackendSession(
+            services=self._services,
+            config=self.config,
+            dispatch=self._dispatch,
+            emit=emit,
+            save_config=self._save_config,
+            translation_users=self._translation_users,
+        )
+
+    def use_config(self, config: AppConfig) -> None:
+        self._config = config
+        self._executor.update_config(config)
 
     # --- snapshot ------------------------------------------------------------
 
@@ -189,15 +207,24 @@ class BackendSession:
 
     def cancel(self) -> None:
         self._state.request.invalidate()
-        if self._translation_future is not None:
-            self._translation_future.cancel()
-            self._translation_future = None
+        self._release_translation()
         if self._examples_future is not None:
             self._examples_future.cancel()
             self._examples_future = None
         self._pending_preview = None
         self._anki.cancel_pending()
-        self._services.cancel_active()
+
+    def _release_translation(self) -> None:
+        future = self._translation_future
+        if future is None:
+            return
+        self._translation_future = None
+        users = self._translation_users[future] - 1
+        if users:
+            self._translation_users[future] = users
+        else:
+            del self._translation_users[future]
+            future.cancel()
 
     def _start_translation(
         self,
@@ -221,7 +248,7 @@ class BackendSession:
         def on_error() -> None:
             self._dispatch(lambda: self._apply_error(request_id))
 
-        self._translation_future = self._executor.run(
+        future = self._executor.run(
             display_text,
             network_text,
             lookup_text,
@@ -230,6 +257,11 @@ class BackendSession:
             on_complete=on_complete,
             on_error=on_error,
         )
+        # Inline dispatch in synchronous callers can have settled the request already.
+        # For daemon dispatch, a callback can still be queued even when this is done.
+        if not future.done():
+            self._translation_future = future
+            self._translation_users[future] = self._translation_users.get(future, 0) + 1
 
     def _apply_partial(self, request_id: int, result: TranslationResult) -> None:
         if not self._state.request.is_active(request_id):
@@ -247,7 +279,7 @@ class BackendSession:
     def _apply_final(self, request_id: int, result: TranslationResult) -> None:
         if not self._state.request.is_active(request_id):
             return
-        self._translation_future = None
+        self._release_translation()
         self._remember_success_result(
             display_text=self._state.memory.text,
             lookup_text=self._state.memory.lookup_text,
@@ -259,7 +291,7 @@ class BackendSession:
     def _apply_error(self, request_id: int) -> None:
         if not self._state.request.is_active(request_id):
             return
-        self._translation_future = None
+        self._release_translation()
         self._presenter.mark_error()
         self._notify(notify_messages.translation_error())
         self._emit_state(Phase.ERROR)
@@ -419,14 +451,23 @@ class BackendSession:
     def anki_prepare_upsert(
         self,
         reply: Callable[[AnkiUpsertPreview | None, str | None], None],
+        *,
+        deck: str | None = None,
+        note_type: str | None = None,
     ) -> None:
+        config = self._config.anki
+        if deck is not None:
+            config = replace(config, deck=deck)
+        if note_type is not None:
+            config = replace(config, model=note_type)
+        self._pending_preview = None
         result = self._state.memory.result
         if result is None or result.status is not TranslationStatus.SUCCESS:
             raise SessionError(ErrorCode.NO_ACTIVE_ENTRY, "No successful translation.")
-        if not self._anki.is_config_ready(self._config.anki):
-            if not self._config.anki.deck:
+        if not self._anki.is_config_ready(config):
+            if not config.deck:
                 self._notify(notify_messages.anki_deck_missing())
-            if not self._config.anki.model:
+            if not config.model:
                 self._notify(notify_messages.anki_model_required(DEFAULT_MODEL_NAME))
             raise SessionError(
                 ErrorCode.NOT_READY, "Anki deck or model is not configured."
@@ -442,7 +483,7 @@ class BackendSession:
             reply(preview, error)
 
         def _on_ready(preview: AnkiUpsertPreview) -> None:
-            self._pending_preview = preview
+            self._pending_preview = (preview, config)
             _reply_once(preview, None)
 
         def _notify(notification: Notification) -> None:
@@ -451,7 +492,7 @@ class BackendSession:
 
         self._anki.prepare_upsert(
             request_id=request_id,
-            config=self._config.anki,
+            config=config,
             original_text=self._state.memory.text,
             result=result,
             examples_override=self._current_collected_example_texts(),
@@ -466,9 +507,10 @@ class BackendSession:
         decision: AnkiUpsertDecision,
         reply: Callable[[UpsertOutcome], None],
     ) -> None:
-        preview = self._pending_preview
-        if preview is None:
+        pending = self._pending_preview
+        if pending is None:
             raise SessionError(ErrorCode.NO_ACTIVE_ENTRY, "Prepare an upsert first.")
+        preview, config = pending
         request_id = self._state.request.current_id
         replied = False
 
@@ -497,7 +539,7 @@ class BackendSession:
 
         self._anki.apply_upsert(
             request_id=request_id,
-            config=self._config.anki,
+            config=config,
             original_text=self._state.memory.text,
             preview=preview,
             decision=decision,
@@ -517,8 +559,7 @@ class BackendSession:
         self._settings.save_config(config, reply)
 
     def _on_settings_saved(self, config: AppConfig) -> None:
-        self._config = config
-        self._executor.update_config(config)
+        self.use_config(config)
         # A source the user just switched off must stop being consulted, and
         # results produced while it was on must not be served from the cache.
         self._services.translator.update_sources(config.sources)

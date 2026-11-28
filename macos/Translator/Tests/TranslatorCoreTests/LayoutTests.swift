@@ -160,62 +160,35 @@ import Testing
     }
 }
 
-@Suite struct PopupFocusRuleTests {
-    /// Esc and outside clicks end the lookup; nothing else does.
-    @Test func onlyDismissalEndsTheSession() {
+@Suite struct PopupPlacementTests {
+    @Test func onlyExplicitDismissalEndsTheSession() {
         #expect(PopupHideReason.dismissed.endsSession)
-        #expect(!PopupHideReason.ownWindowFocused.endsSession)
         #expect(!PopupHideReason.announcementEnded.endsSession)
         #expect(!PopupHideReason.programmatic.endsSession)
     }
 
-    /// Opening Add to Anki from the panel must not close the session it is reading.
-    @Test func ownWindowTakingFocusHidesQuietly() {
-        let reason = PopupFocusRule.reasonAfterResigningKey(
-            panelStillKey: false, newKeyWindowIsOurs: true, dismissalSuspended: false
-        )
-        #expect(reason == .ownWindowFocused)
+    @Test func freePointerIsUnchanged() {
+        let screen = CGRect(x: 0, y: 0, width: 1_280, height: 800)
+        let anchor = CGPoint(x: 320, y: 600)
+        #expect(PopupLayout.nextPointer(anchor, width: 380, visible: screen, occupied: []) == anchor)
     }
 
-    @Test func focusLeavingTheAppDismisses() {
-        let reason = PopupFocusRule.reasonAfterResigningKey(
-            panelStillKey: false, newKeyWindowIsOurs: false, dismissalSuspended: false
-        )
-        #expect(reason == .dismissed)
+    @Test func nestedCardOpensBesideTheSourceWhenThereIsSpace() {
+        let screen = CGRect(x: 0, y: 0, width: 1_280, height: 800)
+        let source = CGRect(x: 80, y: 300, width: 380, height: 350)
+        let pointer = CGPoint(x: 120, y: 560)
+        let anchor = PopupLayout.nextPointer(pointer, width: 380, visible: screen, occupied: [source])
+        let frame = PopupLayout.frame(for: CGSize(width: 380, height: 300), pointer: anchor, visible: screen)
+        #expect(screen.contains(frame))
+        #expect(!source.intersects(frame))
     }
 
-    @Test func regainedKeyOrSuspendedDoesNothing() {
-        #expect(PopupFocusRule.reasonAfterResigningKey(
-            panelStillKey: true, newKeyWindowIsOurs: false, dismissalSuspended: false
-        ) == nil)
-        #expect(PopupFocusRule.reasonAfterResigningKey(
-            panelStillKey: false, newKeyWindowIsOurs: false, dismissalSuspended: true
-        ) == nil)
-    }
-
-    /// A clicked announcement is key; losing key again ends no session, wherever focus went.
-    @Test func announcementLosingKeyEndsNoSession() {
-        for ours in [false, true] {
-            let reason = PopupFocusRule.reasonAfterResigningKey(
-                panelStillKey: false, newKeyWindowIsOurs: ours, dismissalSuspended: false,
-                showingAnnouncement: true
-            )
-            #expect(reason == .announcementEnded)
-            #expect(reason?.endsSession == false)
-        }
-        #expect(PopupFocusRule.reasonAfterResigningKey(
-            panelStillKey: true, newKeyWindowIsOurs: false, dismissalSuspended: false,
-            showingAnnouncement: true
-        ) == nil)
-    }
-
-    /// Esc over one of our windows belongs to that window while an announcement that never
-    /// took key is up; a lookup, or an announcement the user clicked, takes it.
-    @Test func escapeGoesToTheAnnouncementOnlyWhenKey() {
-        #expect(!PopupFocusRule.takesEscape(panelIsKey: false, showingAnnouncement: true))
-        #expect(PopupFocusRule.takesEscape(panelIsKey: true, showingAnnouncement: true))
-        #expect(PopupFocusRule.takesEscape(panelIsKey: false, showingAnnouncement: false))
-        #expect(PopupFocusRule.takesEscape(panelIsKey: true, showingAnnouncement: false))
+    @Test func nestedCardOffsetsItsHeaderOnANarrowScreen() {
+        let screen = CGRect(x: 0, y: 0, width: 740, height: 600)
+        let source = CGRect(x: 90, y: 200, width: 380, height: 300)
+        let pointer = CGPoint(x: 92, y: 498)
+        let anchor = PopupLayout.nextPointer(pointer, width: 380, visible: screen, occupied: [source])
+        #expect(anchor.y < source.maxY)
     }
 }
 

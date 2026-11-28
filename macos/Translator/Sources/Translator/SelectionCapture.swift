@@ -54,9 +54,29 @@ enum SelectionCapture {
 
     /// Current selection, or nil when nothing is selected or permission is missing.
     static func currentSelection() -> String? {
+        if let window = NSApp.keyWindow, window.isKeyWindow {
+            // A nonactivating translation panel can own keyboard focus while another
+            // app is still frontmost. Its responder must have the first opportunity.
+            return localSelection(in: window)
+        }
         if let text = accessibilitySelection(), !text.isEmpty { return text }
         guard isTrusted else { return nil }
         return copyViaKeystroke()
+    }
+
+    static func localSelection(in window: NSWindow) -> String? {
+        guard let responder = window.firstResponder else { return nil }
+        if let view = responder as? NSTextView {
+            let text = view.string as NSString
+            let selected = view.selectedRange()
+            guard selected.length > 0, selected.location <= text.length,
+                  selected.length <= text.length - selected.location else { return nil }
+            let value = text.substring(with: selected).trimmingCharacters(in: .whitespacesAndNewlines)
+            return value.isEmpty ? nil : value
+        }
+        // SwiftUI selectable text and List copy use the responder chain. They don't
+        // require Accessibility or a synthetic event when the window belongs to us.
+        return captureCopy { responder.tryToPerform(#selector(NSText.copy(_:)), with: window) }
     }
 
     // MARK: - Accessibility
@@ -81,23 +101,33 @@ enum SelectionCapture {
 
     /// Sends ⌘C, waits for the pasteboard to change, and restores the previous contents.
     static func copyViaKeystroke() -> String? {
+        captureCopy(sendCommandC)
+    }
+
+    private static var copying = false
+
+    private static func captureCopy(_ copy: () -> Bool) -> String? {
+        guard !copying else { return nil }
+        copying = true
+        defer { copying = false }
         let pasteboard = NSPasteboard.general
         let saved = snapshot(pasteboard)
         let before = pasteboard.changeCount
 
-        guard sendCommandC() else { return nil }
+        guard copy() else { return nil }
 
         var captured: String?
         let deadline = Date().addingTimeInterval(copySettleTimeout)
         while Date() < deadline {
-            if pasteboard.changeCount != before {
+            let copied = pasteboard.changeCount
+            if copied != before {
                 captured = pasteboard.string(forType: .string)?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
+                if pasteboard.changeCount == copied { restore(saved, to: pasteboard) }
                 break
             }
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
         }
-        restore(saved, to: pasteboard)
         guard let captured, !captured.isEmpty else { return nil }
         return captured
     }
