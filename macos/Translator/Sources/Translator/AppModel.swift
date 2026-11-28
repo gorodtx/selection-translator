@@ -112,6 +112,7 @@ final class AppModel {
     /// Saves sent and not answered yet; a load meanwhile would bring back the old values.
     @ObservationIgnored private var settingsSavesInFlight = 0
     private var bannerDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var compactRestoreEntryID: Int?
     /// The last warning the backend sent, so an error phase can say why instead of
     /// "Translation failed."
     private var pendingNotice: (text: String, level: NotificationLevel)?
@@ -196,6 +197,11 @@ final class AppModel {
         switch event.name {
         case IPCEventName.translationState:
             guard let payload = try? event.decode(TranslationStateEvent.self) else { return }
+            // Compact restoration applies its reply only if the shortcut was not superseded.
+            // On the shared session its matching state event may arrive before the reply.
+            if let entryID = compactRestoreEntryID, payload.phase == .final, payload.state.entryId == entryID {
+                return
+            }
             guard payload.requestId >= activeRequestId else { return }  // stale request
             activeRequestId = payload.requestId
             appliedEventRequestId = max(appliedEventRequestId, payload.requestId)
@@ -517,12 +523,16 @@ final class AppModel {
 
     /// Makes a history entry the current lookup. False when the backend refused; the
     /// reason is in `historyOpenFailure` and the state still holds the previous lookup.
-    func selectHistory(_ entryId: Int) async -> Bool {
+    func selectHistory(_ entryId: Int, restoringCompact: Bool = false) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if restoringCompact { compactRestoreEntryID = entryId }
+        defer { if restoringCompact { compactRestoreEntryID = nil } }
         refreshAnkiStatusForLookup()
         do {
             let response = try await client.send(
                 IPCMethod.historySelect, params: ["entry_id": entryId], as: TranslateResponse.self
             )
+            guard !Task.isCancelled else { return false }
             // As for a lookup's reply (see `translate`): never over a newer state.
             guard ReplyOrdering.replyApplies(
                 request: response.requestId, active: activeRequestId, lastEvent: appliedEventRequestId
@@ -534,6 +544,7 @@ final class AppModel {
             withAnimation(Motion.stateChange) { state = response.state }
             return true
         } catch {
+            guard !restoringCompact, !Task.isCancelled else { return false }
             let word = history.first { $0.entryId == entryId }?.text ?? ""
             historyOpenFailure = HistoryOpenFailure(word: word, message: message(for: error))
             return false

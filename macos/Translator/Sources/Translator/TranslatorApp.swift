@@ -157,6 +157,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let client: IPCClient
     private let hotKeys = HotKeyManager()
     private var announceDismissal: Task<Void, Never>?
+    private var lastTranslationEntryID: Int?
+    private var compactReopen: Task<Void, Never>?
     private lazy var popup = PopupPanelController(model: model)
     private var windows: [String: NSWindow] = [:]
     /// Dialogs that follow their content's size (see `present(id:…)`).
@@ -289,27 +291,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The hot key's work, with the capture passed in so the snapshot probes can press
     /// the key without reading (or copying from) the user's real selection.
     ///
-    /// A press while the panel has keyboard focus closes it, as a second press closes
-    /// Maccy. It must not capture: the panel is key, so the ⌘C fallback would copy from
-    /// the panel itself, find nothing, and replace the card with "No text selected."
-    private func translateSelection(capture: () -> String?, refreshTrust: Bool = true) {
-        if popup.isVisible, popup.isKey {
-            popup.dismiss()
+    /// Capture first so a new selection takes precedence over expanding or reopening.
+    private func translateSelection(capture: () -> String?, refreshTrust: Bool = true, at pointer: CGPoint? = nil) {
+        if let text = capture(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            present(text: text, at: pointer)
             return
         }
         if refreshTrust { model.refreshAccessibilityTrust() }
-        guard let text = capture(), !text.isEmpty else {
+        if popup.isVisible, !popup.showingAnnouncement {
+            popup.expandCompact()
+        } else if windows["anki"]?.isVisible != true, let entryID = rememberLastTranslation() {
+            reopenCompact(entryID, at: pointer ?? NSEvent.mouseLocation)
+        } else {
             if model.accessibilityTrusted {
-                announce("No text selected.", level: .info)
+                announce("No text selected.", level: .info, at: pointer)
             } else {
                 SelectionCapture.requestTrust()
                 // The Setup checklist on General says what is missing and has the button;
                 // a popup banner raised here was never on screen.
                 showSettings(pane: .general)
             }
-            return
         }
-        present(text: text)
+    }
+
+    @discardableResult
+    private func rememberLastTranslation() -> Int? {
+        let state = model.state
+        if !state.loading, PopupContent.hasResult(state), let entryID = state.entryId {
+            lastTranslationEntryID = entryID
+        }
+        return lastTranslationEntryID
+    }
+
+    private func reopenCompact(_ entryID: Int, at pointer: CGPoint) {
+        guard compactReopen == nil else { return }
+        compactReopen = Task {
+            let restored = await model.selectHistory(entryID, restoringCompact: true)
+            guard !Task.isCancelled else { return }
+            compactReopen = nil
+            guard restored else {
+                announce("Couldn’t reopen the last translation.", level: .warning, at: pointer)
+                return
+            }
+            model.lastError = nil
+            model.banner = nil
+            showPopup(width: PopupLayout.width(forQuery: model.state.originalText), at: pointer, compact: true)
+            model.speak(PopupSpeech.summary(for: model.state, error: nil))
+        }
+    }
+
+    private func cancelCompactReopen() {
+        compactReopen?.cancel()
+        compactReopen = nil
     }
 
     /// Show Settings on a launch where setup is not finished.
@@ -382,6 +415,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func present(text: String, at pointer: CGPoint? = nil) {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
+        cancelCompactReopen()
+        rememberLastTranslation()
         announceDismissal?.cancel()
         // The panel draws its first frame from the state it is shown with, so the query
         // is in the state before it appears: the headword is there from the first frame,
@@ -393,14 +428,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await model.translate(text) }
     }
 
-    private func showPopup(width: CGFloat, at pointer: CGPoint? = nil, announcement: AppModel.BannerMessage? = nil) {
+    private func showPopup(
+        width: CGFloat, at pointer: CGPoint? = nil, announcement: AppModel.BannerMessage? = nil,
+        compact: Bool = false
+    ) {
         // A lookup replaces an announcement: its timer must not hide the card.
         if announcement == nil { announceDismissal?.cancel() }
         popup.show(
             width: width,
             at: pointer ?? NSEvent.mouseLocation,
             announcement: announcement,
+            compact: compact,
             openAnki: { [weak self] in self?.showAnkiSheet() },
+            openHistory: { [weak self] in self?.showHistory() },
             onDismiss: { [weak self] in Task { await self?.model.closeSession() } }
         )
     }
@@ -535,6 +575,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showHistoryEntry(_ entryId: Int) {
+        cancelCompactReopen()
+        rememberLastTranslation()
         announceDismissal?.cancel()
         let text = model.history.first { $0.entryId == entryId }?.text ?? ""
         let pointer = NSEvent.mouseLocation
@@ -691,7 +733,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Press the hot key with `capture` standing in for the selection: the probes must
     /// neither read the user's selection nor post ⌘C into the user's apps.
     func snapshotHotKeyPress(capture: () -> String?) {
-        translateSelection(capture: capture, refreshTrust: false)
+        translateSelection(capture: capture, refreshTrust: false, at: snapshotPointer)
     }
     func snapshotWindow(id: String) -> NSWindow? { windows[id] }
     /// The Settings window's controller (made on first use): its window, and pane selection.

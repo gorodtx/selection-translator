@@ -10,7 +10,7 @@
 #
 # Pass-through knobs: TRANSLATOR_DEBUG_SNAPSHOT_TEXTS ("a|b|c"),
 # TRANSLATOR_DEBUG_APPEARANCE (light|dark|both), TRANSLATOR_DEBUG_SNAPSHOT_SCENES
-# (popup,settings,history), TRANSLATOR_BACKEND_REPO (checkout whose backend and .venv to run),
+# (popup,settings,history,compact), TRANSLATOR_BACKEND_REPO (checkout whose backend and .venv to run),
 # TRANSLATOR_SNAPSHOT_APP (a binary to render instead of the debug build).
 set -euo pipefail
 
@@ -115,7 +115,7 @@ for scene in "${selected_scenes[@]}"; do
   scene="$(printf '%s' "${scene}" | tr -d '[:space:]')"
   case "${scene}" in
     probes) ;;
-    popup|settings|history|anki|window)
+    popup|settings|history|anki|window|compact)
       if ! find "${OUT}" -maxdepth 1 -name "${scene}-*.png" -print -quit | grep -q .; then
         echo "snapshot run produced no ${scene} images; see ${OUT}/app.log" >&2
         exit 1

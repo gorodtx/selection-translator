@@ -106,8 +106,7 @@ enum ShortcutAvailability {
     /// out, since a hot key always has a modifier.
     static var popupCommands: [MenuKeyEquivalent] {
         PopupFooterRow.allCases.compactMap { row in
-            let shortcut = row.keyboardShortcut
-            guard !shortcut.modifiers.isEmpty else { return nil }
+            guard let shortcut = row.keyboardShortcut, !shortcut.modifiers.isEmpty else { return nil }
             var modifiers: UInt32 = 0
             if shortcut.modifiers.contains(.command) { modifiers |= KeyCombo.commandMask }
             if shortcut.modifiers.contains(.option) { modifiers |= KeyCombo.optionMask }

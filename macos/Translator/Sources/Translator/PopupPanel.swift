@@ -92,6 +92,7 @@ final class PopupPanelController: NSObject {
 
     private var onDismiss: (() -> Void)?
     private var openAnki: (() -> Void)?
+    private var openHistory: (() -> Void)?
 
     private var width: CGFloat = PopupLayout.narrowWidth
     private var naturalHeight: CGFloat = 0
@@ -129,6 +130,17 @@ final class PopupPanelController: NSObject {
     var isVisible: Bool { panel?.isVisible ?? false }
     /// The panel has keyboard focus (a lookup; an announcement never takes it).
     var isKey: Bool { panel?.isKeyWindow ?? false }
+    var isCompact: Bool { chrome.isCompact }
+
+    func expandCompact() {
+        guard chrome.isCompact else { return }
+        chrome.isCompact = false
+        if chrome.highlightedRow == .history { chrome.highlightedRow = nil }
+    }
+
+    func snapshotReduceCompactTransparency(_ enabled: Bool?) {
+        chrome.previewReducesTransparency = enabled
+    }
 
     /// What is listening for dismissal, for the behaviour probes. `installs` counts every
     /// monitor ever added, so a show that replaced one instead of keeping it shows up.
@@ -184,11 +196,14 @@ final class PopupPanelController: NSObject {
         width: CGFloat,
         at pointer: CGPoint,
         announcement: AppModel.BannerMessage? = nil,
+        compact: Bool = false,
         openAnki: @escaping () -> Void,
+        openHistory: @escaping () -> Void = {},
         onDismiss: @escaping () -> Void
     ) {
         self.onDismiss = onDismiss
         self.openAnki = openAnki
+        self.openHistory = openHistory
         let takesKey = announcement == nil
         discardPanelIfAppearanceChanged()
         let panel = ensurePanel()
@@ -197,6 +212,7 @@ final class PopupPanelController: NSObject {
         if !takesKey, panel.isKeyWindow { panel.orderOut(nil) }
         showingAnnouncement = !takesKey
         chrome.announcing = !takesKey
+        chrome.isCompact = takesKey && compact
         chrome.announcement = announcement
         self.width = width
         sizedSinceShow = false
@@ -266,7 +282,7 @@ final class PopupPanelController: NSObject {
         }
     }
 
-    /// The user dismissed the panel: Esc, a click outside it, a second hot key press.
+    /// The user dismissed the panel with Esc or a click outside it.
     /// An announcement has no lookup to end.
     func dismiss() {
         guard !suspendsDismissal else { return }
@@ -365,7 +381,8 @@ final class PopupPanelController: NSObject {
             model: model,
             chrome: chrome,
             onNaturalHeight: { [weak self] height in self?.naturalHeightChanged(height) },
-            onActivate: { [weak self] row in self?.perform(row) }
+            onActivate: { [weak self] row in self?.perform(row) },
+            onExpand: { [weak self] in self?.expandCompact() }
         )
     }
 
@@ -385,11 +402,13 @@ final class PopupPanelController: NSObject {
             model.show(banner: "Translation copied.", level: .success)
         case .newExamples:
             Task { await model.refreshExamples() }
+        case .history:
+            openHistory?()
         }
     }
 
     private var footerRows: PopupFooterNavigation.Rows {
-        PopupFooter.rows(for: model).map { ($0.row, $0.enabled) }
+        PopupFooter.rows(for: model, compact: chrome.isCompact).map { ($0.row, $0.enabled) }
     }
 
     /// Keys the panel handles itself, since nothing inside it takes keyboard focus:

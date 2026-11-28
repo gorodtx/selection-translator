@@ -48,7 +48,7 @@ enum WindowSnapshot {
 ///
 /// - `TRANSLATOR_DEBUG_SNAPSHOT_TEXTS` — lookups to run, separated by `|`.
 /// - `TRANSLATOR_DEBUG_APPEARANCE` — `light`, `dark` or `both` (default).
-/// - `TRANSLATOR_DEBUG_SNAPSHOT_SCENES` — any of `popup,settings,history,anki,probes` (default all).
+/// - `TRANSLATOR_DEBUG_SNAPSHOT_SCENES` — any of `popup,settings,history,anki,probes,compact` (compact is opt-in).
 /// - `TRANSLATOR_DEBUG_ANKI_TEXT` — the lookup the `anki` scene opens Add to Anki for.
 @MainActor
 final class SnapshotRunner {
@@ -118,6 +118,7 @@ final class SnapshotRunner {
             for (name, appearance) in appearances {
                 NSApp.appearance = NSAppearance(named: appearance)
                 if scenes.contains("popup") { await popupScenes(appearance: name) }
+                if scenes.contains("compact") { await compactScene(appearance: name) }
                 if scenes.contains("settings") { await settingsScene(appearance: name) }
                 if scenes.contains("window") { await settingsReopenScene(appearance: name) }
                 if scenes.contains("history") { await historyScene(appearance: name) }
@@ -131,6 +132,108 @@ final class SnapshotRunner {
     }
 
     // MARK: - Scenes
+
+    private func compactScene(appearance: String) async {
+        guard let delegate else { return }
+        let popup = delegate.snapshotPopup
+        popup.suspendsDismissal = true
+        defer {
+            popup.snapshotReduceCompactTransparency(nil)
+            popup.suspendsDismissal = false
+            delegate.snapshotWindow(id: "history")?.close()
+            delegate.snapshotHidePopup()
+        }
+        func closePopup(_ window: NSWindow) {
+            popup.suspendsDismissal = false
+            window.sendEvent(Self.escape(for: window))
+            popup.suspendsDismissal = true
+        }
+        backdrop.cover(topLeft: delegate.snapshotPointer)
+        delegate.snapshotPresent(text: "bank")
+        await waitUntil(timeout: 25) { !delegate.model.state.loading }
+        let state = delegate.model.state
+        guard let entryID = state.entryId, PopupContent.hasResult(state), let fullWindow = delegate.snapshotPopupWindow else {
+            NSLog("[snapshot] PROBE compact-\(appearance)-fixture FAIL no completed result")
+            return
+        }
+        closePopup(fullWindow)
+        let wasClosed = !popup.isVisible
+        delegate.snapshotHotKeyPress { nil }
+        await waitUntil(timeout: 5) { popup.isVisible && popup.isCompact }
+        let opened = wasClosed && popup.isVisible && popup.isCompact && delegate.model.state.entryId == entryID
+        NSLog("[snapshot] PROBE compact-\(appearance)-reopen \(opened ? "PASS" : "FAIL") closed=\(wasClosed) matchingEntry=\(delegate.model.state.entryId == entryID)")
+        guard opened, let compactWindow = delegate.snapshotPopupWindow else { return }
+
+        let preview = CompactTranslation(delegate.model.state)
+        let rows = PopupFooter.rows(for: delegate.model, compact: true)
+        let standardRows = PopupFooter.rows(for: delegate.model)
+        let limits = preview.translations.count == 3 && preview.example != nil && preview.remainder != nil
+            && rows.map(\.row) == standardRows.map(\.row) + [.history]
+        NSLog("[snapshot] PROBE compact-\(appearance)-content \(limits ? "PASS" : "FAIL") translations=\(preview.translations.count) example=\(preview.example != nil) remainder=\(preview.remainder != nil) rows=\(rows.map(\.row))")
+        try? await Task.sleep(for: .milliseconds(350))
+        await capturePopup("compact-\(appearance)")
+        popup.snapshotReduceCompactTransparency(true)
+        await capturePopup("compact-\(appearance)-reduced-transparency")
+        popup.snapshotReduceCompactTransparency(nil)
+
+        let compactHeight = compactWindow.frame.height
+        let requestID = delegate.model.activeRequestId
+        delegate.snapshotHotKeyPress { nil }
+        try? await Task.sleep(for: .milliseconds(400))
+        let expanded = !popup.isCompact && popup.isVisible && delegate.snapshotPopupWindow === compactWindow
+            && delegate.model.state.entryId == entryID && delegate.model.activeRequestId == requestID
+            && compactWindow.frame.height > compactHeight
+        NSLog("[snapshot] PROBE compact-\(appearance)-hotkey-expand \(expanded ? "PASS" : "FAIL") sameWindow=\(delegate.snapshotPopupWindow === compactWindow) compactHeight=\(compactHeight) expandedHeight=\(compactWindow.frame.height)")
+
+        closePopup(compactWindow)
+        delegate.snapshotHotKeyPress { nil }
+        await waitUntil(timeout: 5) { popup.isVisible && popup.isCompact }
+        guard let reopened = delegate.snapshotPopupWindow, popup.isVisible, popup.isCompact else {
+            NSLog("[snapshot] PROBE compact-\(appearance)-blur-click FAIL compact did not reopen")
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(300))
+        let footerHeight = PopupMetrics.rowHeight * CGFloat(rows.count) + PopupMetrics.rowInset
+            + PopupMetrics.separatorInset + 1
+        // Aim at the blurred field outside the label, using native window coordinates.
+        let blurPoint = NSPoint(
+            x: PopupMetrics.textInset + 8,
+            y: footerHeight + PopupMetrics.rowInset + PopupMetrics.compactRemainderHeight / 2
+        )
+        Self.click(at: blurPoint, count: 1, in: reopened)
+        await waitUntil(timeout: 2) { !popup.isCompact }
+        let clicked = !popup.isCompact && popup.isVisible && delegate.snapshotPopupWindow === reopened
+            && delegate.model.state.entryId == entryID
+        NSLog("[snapshot] PROBE compact-\(appearance)-blur-click \(clicked ? "PASS" : "FAIL") expanded=\(!popup.isCompact)")
+
+        closePopup(reopened)
+        delegate.snapshotHotKeyPress { nil }
+        await waitUntil(timeout: 5) { popup.isVisible && popup.isCompact }
+        guard let historySource = delegate.snapshotPopupWindow, popup.isVisible, popup.isCompact else {
+            NSLog("[snapshot] PROBE compact-\(appearance)-history FAIL compact did not reopen")
+            return
+        }
+        try? await Task.sleep(for: .milliseconds(300))
+        Self.click(
+            at: NSPoint(x: PopupMetrics.textInset + 10, y: PopupMetrics.rowInset + PopupMetrics.rowHeight / 2),
+            count: 1, in: historySource
+        )
+        await waitUntil(timeout: 3) { delegate.snapshotWindow(id: "history")?.isVisible == true }
+        let openedHistory = delegate.snapshotWindow(id: "history")?.isVisible == true
+            && popup.lastActivatedRow == .history && delegate.model.state.entryId == entryID
+        NSLog("[snapshot] PROBE compact-\(appearance)-history \(openedHistory ? "PASS" : "FAIL") opened=\(openedHistory)")
+
+        delegate.snapshotWindow(id: "history")?.close()
+        delegate.snapshotHidePopup()
+        delegate.snapshotHotKeyPress { nil }
+        await waitUntil(timeout: 5) { popup.isVisible && popup.isCompact }
+        let startedFromCompact = popup.isVisible && popup.isCompact
+        delegate.snapshotHotKeyPress { "look up" }
+        await waitUntil(timeout: 25) { !delegate.model.state.loading }
+        let selected = startedFromCompact && !popup.isCompact && popup.isVisible
+            && delegate.model.state.originalText == "look up" && delegate.model.state.entryId != entryID
+        NSLog("[snapshot] PROBE compact-\(appearance)-selection-precedence \(selected ? "PASS" : "FAIL") startedCompact=\(startedFromCompact) newEntry=\(delegate.model.state.entryId != entryID)")
+    }
 
     /// Exercise the menu's actual deferred Settings action with an already-open window
     /// hidden behind another application. No user window, permission or data is changed.
@@ -1598,10 +1701,7 @@ final class SnapshotRunner {
             )
         }
 
-        await probe("second-hotkey-press-closes") { panel in
-            // The hot key pressed again over the open card. The capture stands in for the
-            // selection; it must not even be asked, since with the panel key the ⌘C
-            // fallback would copy from the panel and wipe the card.
+        await probe("empty-hotkey-keeps-expanded-popup") { panel in
             let sessions = popup.sessionsEnded
             let before = delegate.model.state.originalText
             var captures = 0
@@ -1610,8 +1710,8 @@ final class SnapshotRunner {
             let ended = popup.sessionsEnded - sessions
             let after = delegate.model.state.originalText
             return (
-                captures == 0 && !panel.isVisible && popup.lastHideReason == .dismissed && ended == 1 && after == before,
-                "captures=\(captures) visible=\(panel.isVisible) reason=\(Self.name(popup.lastHideReason)) closeSession=+\(ended) card “\(before)”→“\(after)”"
+                captures == 1 && panel.isVisible && !popup.isCompact && ended == 0 && after == before,
+                "captures=\(captures) visible=\(panel.isVisible) closeSession=+\(ended) card “\(before)”→“\(after)”"
             )
         }
 
