@@ -560,6 +560,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var searchInToolbar = false
         /// The window takes the content's own size and the user cannot resize it.
         var fitsContent = false
+        var makeWindow: @MainActor (CGRect, NSWindow.StyleMask) -> NSWindow = { rect, styleMask in
+            NSWindow(contentRect: rect, styleMask: styleMask, backing: .buffered, defer: false)
+        }
 
         /// A resizable document-style window, such as History.
         static func document(autosaveName: String? = nil, searchInToolbar: Bool = false) -> WindowChrome {
@@ -571,7 +574,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         /// A fixed-size dialog sized by its content: Add to Anki.
-        static let dialog = WindowChrome(styleMask: [.titled, .closable], fitsContent: true)
+        static let dialog = WindowChrome(
+            styleMask: [.titled, .closable], fitsContent: true, makeWindow: AnkiDialogWindow.init
+        )
     }
 
     /// What reopening a window does to the view inside it. The window itself — frame,
@@ -585,8 +590,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Shows one of the app's own windows, creating it on first use and reusing it after.
     ///
-    /// The windows are standard titled windows with an opaque title bar: content never runs
-    /// under the traffic lights, and toolbars get their look from the system.
+    /// Titled windows keep their content below the title bar, with system toolbars
+    /// for document windows and the app's close control for Add to Anki.
     private func present(
         id: String,
         title: String,
@@ -611,12 +616,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         controller.sizingOptions = chrome.fitsContent ? [.preferredContentSize] : [.minSize]
         if chrome.searchInToolbar { controller.sceneBridgingOptions = [.toolbars] }
 
-        let window = NSWindow(
-            contentRect: CGRect(origin: .zero, size: size),
-            styleMask: chrome.styleMask,
-            backing: .buffered,
-            defer: false
-        )
+        let window = chrome.makeWindow(CGRect(origin: .zero, size: size), chrome.styleMask)
         window.contentViewController = controller
         window.title = title
         window.isReleasedWhenClosed = false

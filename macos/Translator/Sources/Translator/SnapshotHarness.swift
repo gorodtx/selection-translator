@@ -50,6 +50,7 @@ enum WindowSnapshot {
 /// - `TRANSLATOR_DEBUG_APPEARANCE` — `light`, `dark` or `both` (default).
 /// - `TRANSLATOR_DEBUG_SNAPSHOT_SCENES` — any of `popup,settings,history,anki,probes` (default all).
 /// - `TRANSLATOR_DEBUG_ANKI_TEXT` — the lookup the `anki` scene opens Add to Anki for.
+/// - `TRANSLATOR_DEBUG_ANKI_BROWSER_PID` — PID of a browser in a disposable test profile.
 @MainActor
 final class SnapshotRunner {
     private weak var delegate: AppDelegate?
@@ -1194,11 +1195,14 @@ final class SnapshotRunner {
             write(window, "anki-\(appearance)")
             logControls(in: window, name: "anki-\(appearance)")
             if !ankiStandIn { await probeAnkiNotRunning(window) }
-            // Esc is the Cancel button's key equivalent.
+            await probeAnkiWindowChrome(window)
             window.sendEvent(Self.key(53, "\u{1b}", in: window))
             try? await Task.sleep(for: .milliseconds(300))
             NSLog("[snapshot] PROBE anki-escape-cancels \(window.isVisible ? "FAIL still visible" : "PASS")")
             window.close()
+            await probeAnkiStyledClose()
+            await probeAnkiCancel()
+            if unsettled.contains("anki"), await probeAnkiCommandW() { unsettled.remove("anki") }
         } else {
             NSLog("[snapshot] anki window not visible")
         }
@@ -1206,6 +1210,100 @@ final class SnapshotRunner {
         try? await Task.sleep(for: .milliseconds(300))
         await ankiFollowsNewLookup(appearance: appearance)
         if ankiStandIn { await ankiFieldMismatch(appearance: appearance) }
+    }
+
+    private func probeAnkiWindowChrome(_ window: NSWindow) async {
+        let trafficLights: [NSWindow.ButtonType] = [.closeButton, .miniaturizeButton, .zoomButton]
+        let hasNoTrafficLights = trafficLights.allSatisfy { window.standardWindowButton($0)?.isHidden != false }
+        window.performMiniaturize(nil)
+        let isFixed = !window.styleMask.contains(.miniaturizable) && !window.isMiniaturized
+        let keepsLevel = window.level == .floating && !window.hidesOnDeactivate
+        NSLog("PROBE anki-window-chrome \(hasNoTrafficLights && isFixed && keepsLevel ? "PASS" : "FAIL") trafficLightsHidden=\(hasNoTrafficLights) cannotMinimize=\(isFixed) floating=\(keepsLevel)")
+
+        let normal = NSWindow(
+            contentRect: window.frame.offsetBy(dx: 50, dy: -50),
+            styleMask: [.titled, .closable], backing: .buffered, defer: false
+        )
+        normal.isReleasedWhenClosed = false
+        defer { normal.close() }
+        if await makeKey(normal) {
+            Self.click(at: NSPoint(x: normal.frame.width - 15, y: 15), in: normal)
+            try? await Task.sleep(for: .milliseconds(200))
+            let visible = (CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]) ?? []
+            let ordered = visible.compactMap { $0[kCGWindowNumber as String] as? Int }
+            let ankiIndex = ordered.firstIndex(of: window.windowNumber)
+            let normalIndex = ordered.firstIndex(of: normal.windowNumber)
+            let staysAbove = if let ankiIndex, let normalIndex { ankiIndex < normalIndex } else { false }
+            let staysOpen = window.isVisible && normal.isKeyWindow && !window.isKeyWindow
+            NSLog("PROBE anki-outside-click \(staysOpen && staysAbove ? "PASS" : "FAIL") openAfterFocusChange=\(staysOpen) aboveNormalWindow=\(staysAbove)")
+        } else {
+            NSLog("PROBE anki-outside-click SKIP the test window did not become key")
+        }
+        await probeAnkiBrowserFocus(window)
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func probeAnkiBrowserFocus(_ window: NSWindow) async {
+        guard let rawPID = environment["TRANSLATOR_DEBUG_ANKI_BROWSER_PID"] else { return }
+        guard let pid = pid_t(rawPID), let browser = NSRunningApplication(processIdentifier: pid) else {
+            NSLog("PROBE anki-browser-focus FAIL test browser was not running")
+            return
+        }
+        browser.activate()
+        func windowOrder() -> (anki: Int?, browser: Int?) {
+            let visible = (CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]) ?? []
+            return (
+                visible.firstIndex { $0[kCGWindowNumber as String] as? Int == window.windowNumber },
+                visible.firstIndex {
+                    $0[kCGWindowOwnerPID as String] as? pid_t == pid && $0[kCGWindowLayer as String] as? Int == 0
+                }
+            )
+        }
+        await waitUntil(timeout: 4) {
+            let order = windowOrder()
+            return NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+                && order.anki != nil && order.browser != nil
+        }
+        try? await Task.sleep(for: .milliseconds(200))
+        let order = windowOrder()
+        let staysAbove = if let anki = order.anki, let browser = order.browser { anki < browser } else { false }
+        let browserIsFrontmost = NSWorkspace.shared.frontmostApplication?.processIdentifier == pid
+        let passed = browserIsFrontmost && window.isVisible && !window.isKeyWindow && staysAbove
+        NSLog("PROBE anki-browser-focus \(passed ? "PASS" : "FAIL") browserFrontmost=\(browserIsFrontmost) ankiVisible=\(window.isVisible) aboveBrowser=\(staysAbove)")
+    }
+
+    private func probeAnkiStyledClose() async {
+        guard let delegate else { return }
+        delegate.snapshotOpenAnkiFromPopup()
+        guard let window = delegate.snapshotWindow(id: "anki"), window.isVisible else {
+            NSLog("PROBE anki-styled-close FAIL could not reopen the window")
+            return
+        }
+        let button = window.titlebarAccessoryViewControllers.flatMap { $0.view.subviews }
+            .compactMap { $0 as? NSButton }.first { $0.accessibilityLabel() == "Close Add to Anki" }
+        button?.performClick(nil)
+        try? await Task.sleep(for: .milliseconds(200))
+        NSLog("PROBE anki-styled-close \(button != nil && !window.isVisible ? "PASS" : "FAIL")")
+        window.close()
+    }
+
+    private func probeAnkiCancel() async {
+        guard let delegate else { return }
+        delegate.snapshotOpenAnkiFromPopup()
+        guard let window = delegate.snapshotWindow(id: "anki"), window.isVisible else {
+            NSLog("PROBE anki-cancel FAIL could not reopen the window")
+            return
+        }
+        await waitForAccessibility(in: window) { Self.buttonTitles(in: window).contains("Cancel") }
+        if let unseen = Self.accessibilityUnbuilt(window) {
+            NSLog("PROBE anki-cancel SKIP \(unseen)")
+        } else {
+            let pressed = Self.pressButton(titled: "Cancel", in: window)
+            await waitUntil(timeout: 2) { !window.isVisible }
+            NSLog("PROBE anki-cancel \(pressed && !window.isVisible ? "PASS" : "FAIL")")
+        }
+        window.close()
     }
 
     /// With AnkiConnect not answering (the run points it at a closed port), the window
