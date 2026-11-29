@@ -35,6 +35,7 @@ def stub_bundle_checks(monkeypatch: pytest.MonkeyPatch) -> None:
         "signing_identity_changed",
         lambda old, new: revision(old) != revision(new),
     )
+    monkeypatch.setattr(installer, "reset_accessibility_permission", lambda: None)
 
 
 def test_staged_update_and_rollback_preserve_profile(tmp_path: Path) -> None:
@@ -107,6 +108,99 @@ def test_ping_failure_restores_both_slots_and_relaunches_old_app(
     assert operations == [
         ("stop", "current"),
         ("start", "candidate"),
+        ("stop", "candidate"),
+        ("start", "current"),
+    ]
+
+
+def test_live_signature_change_resets_accessibility_before_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = bundle(tmp_path / installer.BUNDLE_NAME, "current")
+    candidate = bundle(tmp_path / "candidate.app", "candidate")
+    operations: list[tuple[str, str]] = []
+
+    def workspace(action: str, app: Path) -> str:
+        operations.append((action, revision(app)))
+        return "quit" if action == "stop" else "3421"
+
+    monkeypatch.setattr(installer, "workspace", workspace)
+    monkeypatch.setattr(installer, "ensure_socket_idle", lambda _socket: None)
+    monkeypatch.setattr(installer, "report_accessibility", lambda _pid: None)
+    monkeypatch.setattr(
+        installer,
+        "reset_accessibility_permission",
+        lambda: operations.append(("reset", revision(target))),
+    )
+
+    async def ready(_socket: Path, app_pid: int) -> int:
+        assert app_pid == 3421
+        return 3422
+
+    monkeypatch.setattr(installer, "wait_for_backend", ready)
+    installer.run("install", tmp_path, candidate, live=True)
+
+    assert operations == [
+        ("stop", "current"),
+        ("reset", "candidate"),
+        ("start", "candidate"),
+    ]
+
+
+def test_staging_and_unchanged_signing_do_not_reset_accessibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = bundle(tmp_path / installer.BUNDLE_NAME, "current")
+    candidate = bundle(tmp_path / "candidate.app", "candidate")
+
+    def unexpected_reset() -> None:
+        pytest.fail("host Accessibility must not be reset")
+
+    monkeypatch.setattr(installer, "reset_accessibility_permission", unexpected_reset)
+    installer.run("install", tmp_path, candidate, live=False)
+    assert revision(target) == "candidate"
+
+    unchanged = bundle(tmp_path / "unchanged.app", "candidate")
+    monkeypatch.setattr(
+        installer,
+        "workspace",
+        lambda action, _app: "quit" if action == "stop" else "3421",
+    )
+    monkeypatch.setattr(installer, "ensure_socket_idle", lambda _socket: None)
+
+    async def ready(_socket: Path, _app_pid: int) -> int:
+        return 3422
+
+    monkeypatch.setattr(installer, "wait_for_backend", ready)
+    monkeypatch.setattr(installer, "report_accessibility", lambda _pid: None)
+    installer.run("install", tmp_path, unchanged, live=True)
+    assert revision(target) == "candidate"
+
+
+def test_accessibility_reset_failure_relaunches_original_app(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = bundle(tmp_path / installer.BUNDLE_NAME, "current")
+    candidate = bundle(tmp_path / "candidate.app", "candidate")
+    operations: list[tuple[str, str]] = []
+
+    def workspace(action: str, app: Path) -> str:
+        operations.append((action, revision(app)))
+        return "quit" if action == "stop" else "3421"
+
+    def fail_reset() -> None:
+        raise installer.InstallError("TCC reset failed")
+
+    monkeypatch.setattr(installer, "workspace", workspace)
+    monkeypatch.setattr(installer, "ensure_socket_idle", lambda _socket: None)
+    monkeypatch.setattr(installer, "reset_accessibility_permission", fail_reset)
+
+    with pytest.raises(installer.InstallError, match="TCC reset failed"):
+        installer.run("install", tmp_path, candidate, live=True)
+
+    assert revision(target) == "current"
+    assert operations == [
+        ("stop", "current"),
         ("stop", "candidate"),
         ("start", "current"),
     ]

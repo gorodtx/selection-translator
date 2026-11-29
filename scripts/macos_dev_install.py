@@ -202,6 +202,26 @@ async def wait_for_backend(path: Path, app_pid: int) -> int:
             return pid
 
 
+def reset_accessibility_permission() -> None:
+    subprocess.run(
+        [
+            "/usr/bin/defaults",
+            "write",
+            BUNDLE_ID,
+            "accessibilityPermissionRequested",
+            "-bool",
+            "false",
+        ],
+        check=True,
+        timeout=10,
+    )
+    subprocess.run(
+        ["/usr/bin/tccutil", "reset", "Accessibility", BUNDLE_ID],
+        check=True,
+        timeout=10,
+    )
+
+
 def report_accessibility(pid: int) -> None:
     # Translator already records its own AXIsProcessTrusted result at startup.
     try:
@@ -245,6 +265,7 @@ def activate(
     *,
     live: bool,
     backup: tuple[Path, Path] | None = None,
+    refresh_accessibility: bool = False,
 ) -> int | None:
     """Activate the prepared bundle. A pair in backup publishes the old bundle first."""
     incoming_identity = directory_identity(incoming)
@@ -279,6 +300,8 @@ def activate(
         verify_bundle(target)
         if not live:
             return None
+        if refresh_accessibility:
+            reset_accessibility_permission()
         pid = int(workspace("start", target))
         if pid <= 0:
             raise InstallError("Launch Services did not return a positive PID")
@@ -353,15 +376,22 @@ def run(
                     require_runtime(incoming, work)
                 backup = None
 
-            if starting_identity is not None and signing_identity_changed(
-                target, incoming
-            ):
+            identity_changed = (
+                starting_identity is not None
+                and signing_identity_changed(target, incoming)
+            )
+            if identity_changed:
                 log(
-                    "Signing identity changed. macOS may require manual Accessibility reauthorization."
+                    "Signing identity changed. A live install will request Accessibility again; staging leaves it unchanged."
                 )
             log(f"Activating {target}; transaction files are in {work}")
             pid = activate(
-                incoming, target, starting_identity, live=live, backup=backup
+                incoming,
+                target,
+                starting_identity,
+                live=live,
+                backup=backup,
+                refresh_accessibility=live and identity_changed,
             )
         except BaseException:
             # Keep the exact bundles and diagnostics if a failed recovery needs manual inspection.
