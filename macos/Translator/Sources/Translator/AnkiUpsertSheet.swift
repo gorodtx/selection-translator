@@ -567,6 +567,18 @@ struct AnkiUpsertSheet: View {
         createNew = preview.matches.isEmpty
         targetNoteIds = preview.matches.first.map { [$0.noteId] } ?? []
         phase = .ready
+        #if ANKI_DELAYED_RESPONSE_PROBE
+        AnkiDelayedResponseProbe.register(
+            word: draftSource?.text ?? "",
+            setDraft: { value, image in
+                translations.add(value)
+                pasteImage(image)
+            },
+            selection: { translations.selection },
+            image: { attachment?.file },
+            apply: { await apply() }
+        )
+        #endif
         if model.ankiStatus.available, model.ankiDecks.isEmpty {
             await model.loadDecks()
         }
