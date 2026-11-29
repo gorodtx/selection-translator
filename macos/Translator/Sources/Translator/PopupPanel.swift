@@ -90,6 +90,7 @@ final class PopupPanelController: NSObject {
 
     private var onDismiss: (() -> Void)?
     private var openAnki: (() -> Void)?
+    private var openHistory: (() -> Void)?
 
     private var width: CGFloat = PopupLayout.narrowWidth
     private var naturalHeight: CGFloat = 0
@@ -123,6 +124,17 @@ final class PopupPanelController: NSObject {
     var isVisible: Bool { panel?.isVisible ?? false }
     /// The panel has keyboard focus (a lookup; an announcement never takes it).
     var isKey: Bool { panel?.isKeyWindow ?? false }
+    var isCompact: Bool { chrome.isCompact }
+
+    func expandCompact() {
+        guard chrome.isCompact else { return }
+        chrome.isCompact = false
+        if chrome.highlightedRow == .history { chrome.highlightedRow = nil }
+    }
+
+    func snapshotReduceCompactTransparency(_ enabled: Bool?) {
+        chrome.previewReducesTransparency = enabled
+    }
 
     /// The last footer row the keyboard or a click activated, for the behaviour probes.
     private(set) var lastActivatedRow: PopupFooterRow?
@@ -154,11 +166,14 @@ final class PopupPanelController: NSObject {
         width: CGFloat,
         at pointer: CGPoint,
         announcement: AppModel.BannerMessage? = nil,
+        compact: Bool = false,
         openAnki: @escaping () -> Void,
+        openHistory: @escaping () -> Void = {},
         onDismiss: @escaping () -> Void
     ) {
         self.onDismiss = onDismiss
         self.openAnki = openAnki
+        self.openHistory = openHistory
         let takesKey = announcement == nil
         discardPanelIfAppearanceChanged()
         let panel = ensurePanel()
@@ -166,6 +181,7 @@ final class PopupPanelController: NSObject {
         if !takesKey, panel.isKeyWindow { panel.orderOut(nil) }
         showingAnnouncement = !takesKey
         chrome.announcing = !takesKey
+        chrome.isCompact = takesKey && compact
         chrome.announcement = announcement
         self.width = width
         sizedSinceShow = false
@@ -333,6 +349,7 @@ final class PopupPanelController: NSObject {
             chrome: chrome,
             onNaturalHeight: { [weak self] height in self?.naturalHeightChanged(height) },
             onActivate: { [weak self] row in self?.perform(row) },
+            onExpand: { [weak self] in self?.expandCompact() },
             onClose: { [weak self] in self?.dismiss() }
         )
     }
@@ -351,11 +368,13 @@ final class PopupPanelController: NSObject {
             model.show(banner: "Translation copied.", level: .success)
         case .newExamples:
             Task { await model.refreshExamples() }
+        case .history:
+            openHistory?()
         }
     }
 
     private var footerRows: PopupFooterNavigation.Rows {
-        PopupFooter.rows(for: model).map { ($0.row, $0.enabled) }
+        PopupFooter.rows(for: model, compact: chrome.isCompact).map { ($0.row, $0.enabled) }
     }
 
     /// Keys the panel handles itself, since nothing inside it takes keyboard focus:

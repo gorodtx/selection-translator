@@ -156,12 +156,14 @@ public enum PopupFooterRow: String, CaseIterable, Equatable, Sendable {
     case addToAnki
     case copyTranslation
     case newExamples
+    case history
 
     public var title: String {
         switch self {
         case .addToAnki: return "Add to Anki…"
         case .copyTranslation: return "Copy Translation"
         case .newExamples: return "New Examples"
+        case .history: return "History"
         }
     }
 

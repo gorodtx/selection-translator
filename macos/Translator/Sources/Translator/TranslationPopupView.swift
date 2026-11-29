@@ -14,6 +14,7 @@ struct TranslationPopupView: View {
     var onNaturalHeight: (CGFloat) -> Void
     /// A footer row was clicked or its shortcut pressed; the panel controller runs it.
     var onActivate: (PopupFooterRow) -> Void
+    var onExpand: () -> Void
     var onClose: () -> Void
 
     @State private var parts = HeightParts()
@@ -159,6 +160,8 @@ struct TranslationPopupView: View {
     private var content: some View {
         if announcing {
             EmptyView()
+        } else if hasResult, chrome.isCompact {
+            compactContent
         } else if hasResult {
             VStack(alignment: .leading, spacing: 0) {
                 if state.hasTranslation {
@@ -216,6 +219,41 @@ struct TranslationPopupView: View {
                     .padding(.bottom, 12)
             }
         }
+    }
+
+    private var compactContent: some View {
+        let preview = CompactTranslation(state)
+        return VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 0) {
+                if let main = preview.translations.first {
+                    Text(main)
+                        .font(.title3)
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if preview.translations.count > 1 {
+                    SectionHeader("Other Translations", first: false)
+                    VStack(alignment: .leading, spacing: PopupMetrics.rowGap) {
+                        ForEach(Array(preview.translations.dropFirst().enumerated()), id: \.offset) { _, translation in
+                            Text(translation).font(.body)
+                        }
+                    }
+                }
+                if let example = preview.example {
+                    SectionHeader("Examples", first: preview.translations.isEmpty)
+                    Text(example).font(.body)
+                }
+            }
+            .textSelection(.enabled)
+            .padding(.horizontal, PopupMetrics.textInset)
+            if let remainder = preview.remainder {
+                CompactRemainder(
+                    text: remainder, previewReducesTransparency: chrome.previewReducesTransparency, action: onExpand
+                )
+                    .padding(.top, PopupMetrics.rowGap)
+            }
+        }
+        .padding(.bottom, preview.remainder == nil ? 12 : PopupMetrics.rowInset)
     }
 
     private func dictionary(_ apple: AppleLexical) -> some View {
@@ -321,7 +359,7 @@ struct TranslationPopupView: View {
             Divider()
                 .padding(.horizontal, PopupMetrics.separatorInset)
                 .padding(.bottom, PopupMetrics.separatorInset)
-            ForEach(PopupFooter.rows(for: model), id: \.row) { item in
+            ForEach(PopupFooter.rows(for: model, compact: chrome.isCompact), id: \.row) { item in
                 MenuRow(item: item, chrome: chrome) { onActivate(item.row) }
             }
         }
@@ -349,7 +387,7 @@ struct FooterRowState {
 @MainActor
 enum PopupFooter {
     /// Empty until there is a result: the footer shows only then.
-    static func rows(for model: TranslationModel) -> [FooterRowState] {
+    static func rows(for model: TranslationModel, compact: Bool = false) -> [FooterRowState] {
         let state = model.state
         guard PopupContent.hasResult(state) else { return [] }
         var rows = [
@@ -373,6 +411,9 @@ enum PopupFooter {
                 busy: state.refreshingExamples
             ))
         }
+        if compact {
+            rows.append(FooterRowState(row: .history, title: PopupFooterRow.history.title, disabledReason: nil))
+        }
         return rows
     }
 
@@ -384,20 +425,22 @@ enum PopupFooter {
 }
 
 extension PopupFooterRow {
-    var hint: KeyHint {
+    var hint: KeyHint? {
         switch self {
         case .addToAnki: return KeyHint(key: "↩")
         case .copyTranslation: return KeyHint(modifiers: "⇧⌘", key: "C")
         case .newExamples: return KeyHint(modifiers: "⌘", key: "R")
+        case .history: return nil
         }
     }
 
     /// ⌘C stays free for copying a text selection, so copying the translation is ⇧⌘C.
-    var keyboardShortcut: KeyboardShortcut {
+    var keyboardShortcut: KeyboardShortcut? {
         switch self {
         case .addToAnki: return .defaultAction
         case .copyTranslation: return KeyboardShortcut("c", modifiers: [.shift, .command])
         case .newExamples: return KeyboardShortcut("r", modifiers: .command)
+        case .history: return nil
         }
     }
 }
@@ -417,6 +460,7 @@ enum PopupMetrics {
     static let numberColumn: CGFloat = 18
     static let numberSpacing: CGFloat = 6
     static let indicatorInset: CGFloat = 6
+    static let compactRemainderHeight: CGFloat = 42
 }
 
 /// Set by the panel controller: whether the panel is capped, so the body scrolls, and
@@ -425,6 +469,9 @@ enum PopupMetrics {
 @Observable
 final class PopupChrome {
     var bodyScrolls = false
+    var isCompact = false
+    /// Only set by the isolated snapshot harness.
+    var previewReducesTransparency: Bool?
     /// The one highlighted footer row, as in a menu: the pointer puts it there, and so do
     /// ↑/↓. Cleared on every show.
     var highlightedRow: PopupFooterRow?
@@ -456,6 +503,52 @@ private extension View {
 }
 
 // MARK: - Pieces
+
+private struct CompactRemainder: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    let text: String
+    var previewReducesTransparency: Bool?
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Label("Show Full Translation", systemImage: "chevron.down")
+                .font(.callout.weight(.medium))
+                .frame(maxWidth: .infinity, minHeight: PopupMetrics.compactRemainderHeight)
+                .background {
+                    if !(previewReducesTransparency ?? reduceTransparency) {
+                        blurredDetail
+                    }
+                }
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("compact-expand")
+    }
+
+    private var detail: some View {
+        Text(text)
+            .font(.body)
+            .foregroundStyle(.primary)
+            .lineLimit(2)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.horizontal, PopupMetrics.textInset)
+    }
+
+    private var blurredDetail: some View {
+        ZStack {
+            detail.blur(radius: 14)
+            detail.blur(radius: 8)
+                .mask(LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom))
+            detail.blur(radius: 4)
+                .mask(LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .center))
+        }
+        .opacity(0.42)
+        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
 
 private struct SectionHeader: View {
     let title: String
@@ -550,17 +643,22 @@ private struct MenuRow: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 0) {
-                Text(title)
-                    .font(.body)
-                    .lineLimit(1)
+                if item.row == .history {
+                    Label(title, systemImage: "clock.arrow.circlepath")
+                        .font(.body)
+                } else {
+                    Text(title)
+                        .font(.body)
+                        .lineLimit(1)
+                }
                 Spacer(minLength: 8)
                 if item.busy {
                     ProgressView()
                         .controlSize(.small)
                         .scaleEffect(0.8)
                         .frame(height: 16)
-                } else {
-                    item.row.hint.font(.body)
+                } else if let hint = item.row.hint {
+                    hint.font(.body)
                 }
             }
             .padding(.horizontal, PopupMetrics.textInset - PopupMetrics.rowInset)
@@ -587,8 +685,9 @@ private struct MenuRow: View {
         }
         .help(item.disabledReason ?? "")
         .accessibilityLabel(title)
+        .accessibilityIdentifier("popup-footer-\(item.row.rawValue)")
         // The shortcut glyphs are hidden from VoiceOver, so the hint says the shortcut.
-        .accessibilityHint(item.disabledReason ?? item.row.hint.spoken)
+        .accessibilityHint(item.disabledReason ?? item.row.hint?.spoken ?? "")
     }
 }
 

@@ -158,8 +158,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let hotKeys = HotKeyManager()
     private var announceDismissal: Task<Void, Never>?
     private lazy var announcementPanel = PopupPanelController(model: TranslationModel(app: model))
-    private var translationPanels: [UUID: PopupPanelController] = [:]
-    private var translationOrder: [UUID] = []
+    // The ID also records the order in which the windows opened.
+    private var nextTranslationID = 0
+    private var translationPanels: [Int: PopupPanelController] = [:]
+    private var translationOrder: [Int] = []
+    private var lastSuccessfulTranslation: (windowID: Int, entryID: Int)?
+    private var pendingCompactLookup: TranslationModel?
     private var windows: [String: NSWindow] = [:]
     /// Dialogs that follow their content's size (see `present(id:…)`).
     private var contentSizeObservers: [String: NSKeyValueObservation] = [:]
@@ -255,6 +259,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cancelCompactReopen()
         for panel in translationPanels.values { panel.model.close() }
         BackendBootstrap.shared.stop()
         hotKeys.unregister()
@@ -293,21 +298,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the key without reading (or copying from) the user's real selection.
     ///
     /// Capture before a new panel takes focus from the source window.
-    private func translateSelection(capture: () -> String?, refreshTrust: Bool = true) {
+    private func translateSelection(capture: () -> String?, refreshTrust: Bool = true, at pointer: CGPoint? = nil) {
         let text = capture()
         if refreshTrust { model.refreshAccessibilityTrust() }
-        guard let text, !text.isEmpty else {
-            if model.accessibilityTrusted || NSApp.keyWindow?.isKeyWindow == true {
-                announce("No text selected.", level: .info)
-            } else {
-                SelectionCapture.requestTrust()
-                // The Setup checklist on General says what is missing and has the button;
-                // a popup banner raised here was never on screen.
-                showSettings(pane: .general)
-            }
+        if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            present(text: text, at: pointer)
             return
         }
-        present(text: text)
+        let visible = translationOrder.reversed().compactMap { id in
+            translationPanels[id].flatMap { $0.isVisible ? $0 : nil }
+        }
+        if !visible.isEmpty {
+            let compact = visible.first { $0.isKey && $0.isCompact } ?? visible.first(where: \.isCompact)
+            compact?.expandCompact()
+            return
+        }
+        if let lastSuccessfulTranslation {
+            reopenCompact(entryID: lastSuccessfulTranslation.entryID, at: pointer ?? NSEvent.mouseLocation)
+        } else if model.accessibilityTrusted || NSApp.keyWindow?.isKeyWindow == true {
+            announce("No text selected.", level: .info, at: pointer)
+        } else {
+            SelectionCapture.requestTrust()
+            showSettings(pane: .general)
+        }
+    }
+
+    private func reopenCompact(entryID: Int, at pointer: CGPoint) {
+        guard pendingCompactLookup == nil else { return }
+        let lookup = TranslationModel(app: model)
+        pendingCompactLookup = lookup
+        Task { [weak self] in
+            guard let self, self.pendingCompactLookup === lookup else { return }
+            do {
+                try await lookup.selectHistory(entryID)
+                if let waitToPresent = self.snapshotAwaitCompactPresentation { await waitToPresent() }
+                guard self.pendingCompactLookup === lookup else { return }
+                self.pendingCompactLookup = nil
+                self.showPopup(lookup, at: pointer, compact: true)
+                self.model.speak(PopupSpeech.summary(for: lookup.state, error: nil))
+            } catch {
+                guard self.pendingCompactLookup === lookup else { return }
+                self.cancelCompactReopen()
+                self.announce("Couldn’t reopen the last translation.", level: .warning, at: pointer)
+            }
+        }
+    }
+
+    private func cancelCompactReopen() {
+        let lookup = pendingCompactLookup
+        pendingCompactLookup = nil
+        lookup?.close()
     }
 
     /// Show Settings on a launch where setup is not finished.
@@ -386,10 +426,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await lookup.translate(text) }
     }
 
-    private func showPopup(_ lookup: TranslationModel, at pointer: CGPoint) {
+    private func showPopup(_ lookup: TranslationModel, at pointer: CGPoint, compact: Bool = false) {
+        cancelCompactReopen()
         announceDismissal?.cancel()
         announcementPanel.hide(reason: .announcementEnded)
-        let id = UUID()
+        nextTranslationID += 1
+        let id = nextTranslationID
         let panel = PopupPanelController(model: lookup)
         let width = PopupLayout.width(forQuery: lookup.state.originalText)
         let position = PopupLayout.nextPointer(
@@ -404,14 +446,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         translationOrder.append(id)
         panel.show(
             width: width, at: position,
+            compact: compact,
             openAnki: { [weak self] in self?.showAnkiSheet(for: id) },
+            openHistory: { [weak self] in self?.showHistory() },
             onDismiss: { [weak self] in self?.closePopup(id) }
         )
     }
 
-    private func closePopup(_ id: UUID) {
+    private func closePopup(_ id: Int) {
         guard let panel = translationPanels.removeValue(forKey: id) else { return }
         translationOrder.removeAll { $0 == id }
+        let state = panel.model.state
+        if id > (lastSuccessfulTranslation?.windowID ?? 0),
+           !state.loading, panel.model.lastError == nil, PopupContent.hasResult(state), let entryID = state.entryId {
+            lastSuccessfulTranslation = (id, entryID)
+        }
         close(id: ankiWindowID(for: id))
         panel.model.close()
     }
@@ -519,14 +568,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     )
 
-    private func ankiWindowID(for id: UUID) -> String { "anki-\(id.uuidString)" }
+    private func ankiWindowID(for id: Int) -> String { "anki-\(id)" }
 
     func showAnkiSheet() {
         guard let id = translationOrder.last else { return }
         showAnkiSheet(for: id)
     }
 
-    private func showAnkiSheet(for id: UUID) {
+    private func showAnkiSheet(for id: Int) {
         guard let lookup = translationPanels[id]?.model else { return }
         let windowID = ankiWindowID(for: id)
         present(
@@ -548,6 +597,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func showHistoryEntry(_ entryId: Int) {
+        cancelCompactReopen()
         let text = model.history.first { $0.entryId == entryId }?.text ?? ""
         let pointer = NSEvent.mouseLocation
         let lookup = TranslationModel(app: model)
@@ -707,7 +757,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let id = translationOrder.last, let panel = translationPanels[id] else { return }
         panel.show(
             width: PopupLayout.width(forQuery: panel.model.state.originalText), at: snapshotPointer,
+            compact: panel.isCompact,
             openAnki: { [weak self] in self?.showAnkiSheet(for: id) },
+            openHistory: { [weak self] in self?.showHistory() },
             onDismiss: { [weak self] in self?.closePopup(id) }
         )
     }
@@ -718,8 +770,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Press the hot key with `capture` standing in for the selection: the probes must
     /// neither read the user's selection nor post ⌘C into the user's apps.
     func snapshotHotKeyPress(capture: () -> String?) {
-        translateSelection(capture: capture, refreshTrust: false)
+        translateSelection(capture: capture, refreshTrust: false, at: snapshotPointer)
     }
+    var snapshotPendingCompactLookup: TranslationModel? { pendingCompactLookup }
+    var snapshotAwaitCompactPresentation: (() async -> Void)?
+    var snapshotVisibleTranslationCount: Int { translationPanels.values.filter(\.isVisible).count }
     func snapshotWindow(id: String) -> NSWindow? {
         if id == "anki" {
             return translationOrder.reversed().lazy.compactMap { self.windows[self.ankiWindowID(for: $0)] }.first
