@@ -57,7 +57,11 @@ from desktop_app.platform.macos.db_download import (
     load_assets,
     resolve_lock_path,
 )
-from desktop_app.platform.macos.ipc.server import IpcServer
+from desktop_app.platform.macos.ipc.server import (
+    IpcConnection,
+    IpcServer,
+    RequestHandler,
+)
 from desktop_app.platform.macos.session import (
     BackendSession,
     SessionError,
@@ -172,7 +176,48 @@ class BackendApi:
         self._refresh_engines_async = refresh_engines_async
         self._downloader = downloader
 
-    async def handle(self, request: Request) -> JsonObject:
+    def connect(self, peer: IpcConnection) -> tuple[RequestHandler, Callable[[], None]]:
+        """Opt a Swift window into state and events owned by this socket."""
+        window: BackendSession | None = None
+
+        def close() -> None:
+            nonlocal window
+            if window is not None:
+                window.cancel()
+                window = None
+
+        async def handle(request: Request) -> JsonObject:
+            nonlocal window
+            if (
+                request.method == Method.PING
+                and request.params.get("window_session") is True
+            ):
+                if window is None:
+                    peer.receives_broadcast = False
+                    window = self._session.for_window(peer.emit)
+                response = await self._ping()
+                response["capabilities"] = {
+                    "history_persistence": True,
+                    "window_session": True,
+                }
+                return response
+            if peer.receives_broadcast:
+                return await self.handle(request)
+            if request.method == Method.CLOSE:
+                close()
+                return {}
+            if window is None:
+                raise ProtocolDecodeError(
+                    ErrorCode.NO_ACTIVE_ENTRY, "Window is closed."
+                )
+            window.use_config(self._session.config)
+            return await self.handle(request, window=window)
+
+        return handle, close
+
+    async def handle(
+        self, request: Request, *, window: BackendSession | None = None
+    ) -> JsonObject:
         try:
             method = Method(request.method)
         except ValueError as exc:
@@ -180,16 +225,39 @@ class BackendApi:
                 ErrorCode.UNKNOWN_METHOD, f"Unknown method {request.method!r}."
             ) from exc
         try:
-            return await self._dispatch(method, request.params)
+            return await self._dispatch(method, request.params, window=window)
         except SessionError as exc:
             raise ProtocolDecodeError(exc.code, exc.message) from exc
         except TimeoutError as exc:
-            raise ProtocolDecodeError(
-                ErrorCode.INTERNAL, f"{method} timed out."
-            ) from exc
+            code = (
+                ErrorCode.TIMEOUT
+                if method is Method.ANKI_APPLY_UPSERT
+                else ErrorCode.INTERNAL
+            )
+            raise ProtocolDecodeError(code, f"{method} timed out.") from exc
 
-    async def _dispatch(self, method: Method, params: JsonObject) -> JsonObject:
-        session = self._session
+    async def _dispatch(
+        self,
+        method: Method,
+        params: JsonObject,
+        *,
+        window: BackendSession | None = None,
+    ) -> JsonObject:
+        session = (
+            window
+            if window is not None
+            and method
+            in {
+                Method.TRANSLATE,
+                Method.HISTORY_SELECT,
+                Method.EXAMPLES_REFRESH,
+                Method.COPY_ALL,
+                Method.CANCEL,
+                Method.ANKI_PREPARE_UPSERT,
+                Method.ANKI_APPLY_UPSERT,
+            }
+            else self._session
+        )
         if method is Method.PING:
             return await self._ping()
         if method is Method.TRANSLATE:
@@ -240,11 +308,17 @@ class BackendApi:
             result = await self._await_reply(session.anki_create_model, _ANKI_TIMEOUT_S)
             return action_result_to_json(result)
         if method is Method.ANKI_PREPARE_UPSERT:
+            draft_deck = get_str(params, "deck") if "deck" in params else None
+            note_type = get_str(params, "note_type") if "note_type" in params else None
 
             def start_prepare(
                 reply: Callable[[tuple[AnkiUpsertPreview | None, str | None]], None],
             ) -> None:
-                session.anki_prepare_upsert(lambda prev, err: reply((prev, err)))
+                session.anki_prepare_upsert(
+                    lambda prev, err: reply((prev, err)),
+                    deck=draft_deck,
+                    note_type=note_type,
+                )
 
             preview, error = await self._await_reply(start_prepare, _ANKI_TIMEOUT_S)
             if preview is None:
@@ -437,7 +511,9 @@ class Daemon:
         )
         if apple.is_available():
             refresh_engines()
-        server = IpcServer(socket_path=self._socket_path, handler=api.handle)
+        server = IpcServer(
+            socket_path=self._socket_path, handler=api.handle, connect=api.connect
+        )
         for signum in (signal.SIGINT, signal.SIGTERM):
             with contextlib.suppress(NotImplementedError, RuntimeError):
                 loop.add_signal_handler(signum, self.request_stop)

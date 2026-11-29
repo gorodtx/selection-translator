@@ -9,12 +9,13 @@ import TranslatorCore
 /// frame. The body is the only flexible part: when the panel is capped, it scrolls inside
 /// its own clipped region and nothing can draw over the header or the footer.
 struct TranslationPopupView: View {
-    @Bindable var model: AppModel
+    @Bindable var model: TranslationModel
     var chrome: PopupChrome
     var onNaturalHeight: (CGFloat) -> Void
     /// A footer row was clicked or its shortcut pressed; the panel controller runs it.
     var onActivate: (PopupFooterRow) -> Void
     var onExpand: () -> Void
+    var onClose: () -> Void
 
     @State private var parts = HeightParts()
     /// The body is scrolled away from its top: a hairline separates it from the header,
@@ -104,10 +105,12 @@ struct TranslationPopupView: View {
                             .popupSecondaryText()
                             .lineLimit(4)
                             .truncationMode(.tail)
+                            .textSelection(.enabled)
                     } else {
                         Text(query)
                             .font(.title2.weight(.semibold))
                             .lineLimit(2)
+                            .textSelection(.enabled)
                     }
                     Spacer(minLength: 0)
                     if state.loading {
@@ -122,9 +125,21 @@ struct TranslationPopupView: View {
                     Text(pronunciation)
                         .font(.callout)
                         .popupSecondaryText()
+                        .textSelection(.enabled)
                 }
             }
-            .textSelection(.enabled)
+            .padding(.trailing, 30)
+            .overlay(alignment: .topTrailing) {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Close Translation")
+                .help("Close Translation (⌘W)")
+            }
             .padding(.horizontal, PopupMetrics.textInset)
             .padding(.top, 12)
             .padding(.bottom, 8)
@@ -372,7 +387,7 @@ struct FooterRowState {
 @MainActor
 enum PopupFooter {
     /// Empty until there is a result: the footer shows only then.
-    static func rows(for model: AppModel, compact: Bool = false) -> [FooterRowState] {
+    static func rows(for model: TranslationModel, compact: Bool = false) -> [FooterRowState] {
         let state = model.state
         guard PopupContent.hasResult(state) else { return [] }
         var rows = [
@@ -402,8 +417,8 @@ enum PopupFooter {
         return rows
     }
 
-    private static func ankiUnavailableReason(_ model: AppModel) -> String? {
-        if !model.ankiStatus.available { return "Anki isn’t running, or AnkiConnect isn’t installed." }
+    private static func ankiUnavailableReason(_ model: TranslationModel) -> String? {
+        if !model.app.ankiStatus.available { return "Anki isn’t running, or AnkiConnect isn’t installed." }
         if !model.state.canAddAnki { return "This result can’t be added to Anki." }
         return nil
     }

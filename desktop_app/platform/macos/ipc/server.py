@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 import contextlib
+from dataclasses import dataclass
 import logging
 import os
 from pathlib import Path
@@ -25,22 +26,39 @@ from desktop_app.platform.macos.ipc.protocol import (
 logger = logging.getLogger(__name__)
 
 type RequestHandler = Callable[[Request], Awaitable[JsonObject]]
+type ConnectionHandler = Callable[
+    [IpcConnection], tuple[RequestHandler, Callable[[], None]]
+]
 
 # sun_path is 104 bytes on Darwin (108 on Linux) including the terminator.
 MAX_SOCKET_PATH_BYTES = 103
 # Closed clients let `wait_closed()` return at once; the bound only exists so
 # one wedged handler cannot hang the shutdown.
 _SHUTDOWN_TIMEOUT_S = 2.0
+_MAX_QUEUED_REQUESTS = 16
+
+
+@dataclass(slots=True)
+class IpcConnection:
+    emit: Callable[[Event, JsonObject], None]
+    receives_broadcast: bool = True
 
 
 class IpcServer:
     """NDJSON request/response + broadcast server over a Unix domain socket."""
 
-    def __init__(self, *, socket_path: Path, handler: RequestHandler) -> None:
+    def __init__(
+        self,
+        *,
+        socket_path: Path,
+        handler: RequestHandler,
+        connect: ConnectionHandler | None = None,
+    ) -> None:
         self._socket_path = socket_path
         self._handler = handler
         self._server: asyncio.AbstractServer | None = None
-        self._writers: set[asyncio.StreamWriter] = set()
+        self._connect = connect
+        self._writers: dict[asyncio.StreamWriter, IpcConnection] = {}
         self._owns_socket = False
 
     @property
@@ -116,7 +134,9 @@ class IpcServer:
         if not self._writers:
             return
         data = encode_event(event, payload)
-        for writer in list(self._writers):
+        for writer, peer in list(self._writers.items()):
+            if not peer.receives_broadcast:
+                continue
             try:
                 writer.write(data)
             except Exception:
@@ -125,7 +145,23 @@ class IpcServer:
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
-        self._writers.add(writer)
+        def emit(event: Event, payload: JsonObject) -> None:
+            if writer not in self._writers:
+                return
+            try:
+                writer.write(encode_event(event, payload))
+            except (ConnectionError, OSError):
+                self._drop_writer(writer)
+
+        peer = IpcConnection(emit=emit)
+        self._writers[writer] = peer
+        handler = self._handler
+        disconnect: Callable[[], None] | None = None
+        if self._connect is not None:
+            handler, disconnect = self._connect(peer)
+        requests: asyncio.Queue[bytes] = asyncio.Queue(maxsize=_MAX_QUEUED_REQUESTS)
+        worker = asyncio.create_task(self._serve_requests(requests, writer, handler))
+        worker.add_done_callback(lambda _: self._drop_writer(writer))
         logger.debug("ipc client connected (%d total)", len(self._writers))
         try:
             while True:
@@ -145,27 +181,44 @@ class IpcServer:
                     break
                 if not line.strip():
                     continue
-                await self._process_line(line, writer)
-                try:
-                    await writer.drain()
-                except (ConnectionError, OSError):
+                # The reader detects EOF even while an Anki/examples handler awaits I/O.
+                # The worker keeps state-changing commands ordered within this peer.
+                if requests.full():
                     break
+                requests.put_nowait(line)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("ipc client loop failed")
         finally:
             self._drop_writer(writer)
+            if disconnect is not None:
+                disconnect()
+            worker.cancel()
+            with contextlib.suppress(asyncio.CancelledError, ConnectionError, OSError):
+                await worker
             logger.debug("ipc client disconnected (%d total)", len(self._writers))
 
-    async def _process_line(self, line: bytes, writer: asyncio.StreamWriter) -> None:
+    async def _serve_requests(
+        self,
+        requests: asyncio.Queue[bytes],
+        writer: asyncio.StreamWriter,
+        handler: RequestHandler,
+    ) -> None:
+        while True:
+            await self._process_line(await requests.get(), writer, handler)
+            await writer.drain()
+
+    async def _process_line(
+        self, line: bytes, writer: asyncio.StreamWriter, handler: RequestHandler
+    ) -> None:
         try:
             request = decode_request(line)
         except ProtocolDecodeError as exc:
             writer.write(encode_error(None, ProtocolError(exc.code, exc.message)))
             return
         try:
-            result = await self._handler(request)
+            result = await handler(request)
         except ProtocolDecodeError as exc:
             writer.write(encode_error(request.id, ProtocolError(exc.code, exc.message)))
             return
@@ -183,7 +236,7 @@ class IpcServer:
         writer.write(encode_response(request.id, result))
 
     def _drop_writer(self, writer: asyncio.StreamWriter) -> None:
-        self._writers.discard(writer)
+        self._writers.pop(writer, None)
         with contextlib.suppress(Exception):
             writer.close()
 

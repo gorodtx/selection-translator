@@ -8,7 +8,7 @@ import TranslatorCore
 /// Laid out like a settings pane (a right-aligned label column, controls stacked to its
 /// right), with Cancel and the default button at the bottom right, outside any scrolling.
 struct AnkiUpsertSheet: View {
-    @Bindable var model: AppModel
+    @Bindable var model: TranslationModel
     var openSettings: () -> Void
     var onFinished: (Bool) -> Void
 
@@ -46,6 +46,8 @@ struct AnkiUpsertSheet: View {
     @State private var formHeight: CGFloat = 0
     /// The newest preparation this window started; an older one finishing late is ignored.
     @State private var preparation = UUID()
+    @State private var draftDeck: String?
+    @State private var draftNoteType: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -94,28 +96,27 @@ struct AnkiUpsertSheet: View {
         .frame(width: Self.width)
         .onAppear { prepare() }
         .onDisappear {
-            // Closed: no preparation of ours is wanted any more.
             preparation = UUID()
-            model.ankiNoteSource = nil
-            model.abandonUpsertPreparation()
         }
         // Fixed in Settings while this window waited: carry on without being asked.
-        .onChange(of: model.settings.anki) {
-            if case .notSetUp = phase, AnkiSetupGap.gaps(in: model.settings.anki).isEmpty {
+        .onChange(of: model.app.settings.anki) {
+            if case .notSetUp = phase, AnkiSetupGap.gaps(in: model.app.settings.anki).isEmpty {
                 prepare()
             }
         }
         // Anki opened while this window said it was not running.
-        .onChange(of: model.ankiStatus.available) { _, available in
+        .onChange(of: model.app.ankiStatus.available) { _, available in
             if available, phase == .notRunning { prepare() }
         }
         // The field names fixed (in Settings, or by choosing another note type): prepare
         // again, since the notes that match this word are found through the word field.
-        .onChange(of: model.ankiFieldIssues.isEmpty) { hadNone, hasNone in
-            if !hadNone, hasNone, phase == .ready { prepare() }
+        .onChange(of: model.app.ankiFieldIssues.isEmpty) { hadNone, hasNone in
+            if !hadNone, hasNone, phase == .ready,
+               draftNoteType == model.app.settings.anki.model, fieldWarning != nil {
+                prepare()
+            }
         }
-        // Another lookup while this window is open — a new word, a history entry, the
-        // popup dismissed — drops the note the backend prepared, and Add would fail.
+        // A lookup can finish while its own Add to Anki window is open.
         .onChange(of: lookup) { followLookup() }
     }
 
@@ -126,7 +127,7 @@ struct AnkiUpsertSheet: View {
         AnkiNoteSource(
             text: model.state.originalText.trimmingCharacters(in: .whitespacesAndNewlines),
             requestId: model.activeRequestId,
-            closedSessions: model.closedSessions,
+            closedSessions: model.isClosed ? 1 : 0,
             finished: !model.state.loading
         )
     }
@@ -199,10 +200,10 @@ struct AnkiUpsertSheet: View {
         SettingsSection(title: "Note Type") {
             // The same pop-up as in Settings; a new note type has other fields, so the
             // preview is made again for it.
-            if model.ankiNoteTypesSupported {
-                AnkiNoteTypePicker(model: model) { prepare() }
+            if model.app.ankiNoteTypesSupported {
+                AnkiNoteTypePicker(model: model.app, draftSelection: $draftNoteType) { prepare() }
             } else {
-                Text(model.settings.anki.model)
+                Text(draftNoteType ?? model.app.settings.anki.model)
             }
         }
 
@@ -248,19 +249,20 @@ struct AnkiUpsertSheet: View {
     /// it changes the default deck (as Anki's own Add window does) and looks for matches
     /// in the new deck, since the matches found so far belong to the old one.
     private var deckPicker: some View {
-        let current = model.settings.anki.deck
+        let current = draftDeck ?? model.app.settings.anki.deck
         // The configured deck leads the list when Anki does not have it, so the pop-up says
         // what is set; a blank one is no deck at all, not an empty item.
-        let decks = model.ankiDecks.contains(current) || current.isEmpty
-            ? model.ankiDecks
-            : [current] + model.ankiDecks
+        let decks = model.app.ankiDecks.contains(current) || current.isEmpty
+            ? model.app.ankiDecks
+            : [current] + model.app.ankiDecks
         return Picker("Deck", selection: Binding(
             get: { current },
             set: { deck in
                 guard deck != current else { return }
-                model.settings.anki.deck = deck
+                draftDeck = deck
+                model.app.settings.anki.deck = deck
                 Task {
-                    await model.selectDeck(deck)
+                    await model.app.selectDeck(deck)
                     prepare()
                 }
             }
@@ -270,8 +272,8 @@ struct AnkiUpsertSheet: View {
         }
         .labelsHidden()
         .fixedSize()
-        .disabled(model.ankiDecks.isEmpty)
-        .help(model.ankiDecks.isEmpty ? "Anki hasn’t listed its decks. Is Anki running?" : "The deck the note goes to.")
+        .disabled(model.app.ankiDecks.isEmpty)
+        .help(model.app.ankiDecks.isEmpty ? "Anki hasn’t listed its decks. Is Anki running?" : "The deck the note goes to.")
     }
 
     @ViewBuilder
@@ -405,7 +407,7 @@ struct AnkiUpsertSheet: View {
         if let applyFailure {
             return Status(text: applyFailure, symbol: "xmark.circle.fill", tint: .red)
         }
-        if phase == .ready, !model.ankiStatus.available {
+        if phase == .ready, !model.app.ankiStatus.available {
             return Status(
                 text: "Anki isn’t running. Open Anki with AnkiConnect to add the note.",
                 symbol: "exclamationmark.triangle.fill",
@@ -426,7 +428,7 @@ struct AnkiUpsertSheet: View {
     /// then refuses the note as empty, so Add is not offered until they are fixed.
     private var fieldWarning: String? {
         guard phase == .ready else { return nil }
-        return AnkiFieldCheck.warning(issues: model.ankiFieldIssues, noteType: model.settings.anki.model)
+        return AnkiFieldCheck.warning(issues: model.draftFieldIssues, noteType: draftNoteType ?? "")
     }
 
     /// The default button: what moves this window forward in its current state.
@@ -473,19 +475,21 @@ struct AnkiUpsertSheet: View {
     }
 
     private func finishPreparing(_ token: UUID) async {
-        async let status: Void = model.refreshAnkiStatus()
-        await model.prepareUpsert()
+        async let status: Void = model.app.refreshAnkiStatus()
+        if draftDeck?.isEmpty != false { draftDeck = model.app.settings.anki.deck }
+        if draftNoteType?.isEmpty != false { draftNoteType = model.app.settings.anki.model }
+        await model.prepareUpsert(deck: draftDeck, noteType: draftNoteType)
         await status
         // A newer lookup or a closed window took over while this one was out.
         guard token == preparation else { return }
         guard let preview = model.upsertPreview else {
             // The status was asked alongside: an Anki that does not answer is the reason,
             // whatever else is missing.
-            guard model.ankiStatus.available else {
+            guard model.app.ankiStatus.available else {
                 phase = .notRunning
                 return
             }
-            let gaps = AnkiSetupGap.gaps(in: model.settings.anki)
+            let gaps = AnkiSetupGap.gaps(in: model.app.settings.anki)
             if let instruction = AnkiSetupGap.instruction(for: gaps) {
                 phase = .notSetUp(instruction)
             } else {
@@ -501,8 +505,8 @@ struct AnkiUpsertSheet: View {
         createNew = preview.matches.isEmpty
         targetNoteIds = preview.matches.first.map { [$0.noteId] } ?? []
         phase = .ready
-        if model.ankiStatus.available, model.ankiDecks.isEmpty {
-            await model.loadDecks()
+        if model.app.ankiStatus.available, model.app.ankiDecks.isEmpty {
+            await model.app.loadDecks()
         }
     }
 

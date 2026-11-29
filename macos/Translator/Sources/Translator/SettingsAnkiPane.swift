@@ -274,6 +274,7 @@ struct AnkiNoteTypePicker: View {
     /// One width for the pop-ups of a column (the Anki pane passes `AnkiPopUpItems.width`);
     /// nil sizes the pop-up to its longest item.
     var width: CGFloat?
+    var draftSelection: Binding<String?>? = nil
     var onChange: () async -> Void = {}
 
     var body: some View {
@@ -296,11 +297,12 @@ struct AnkiNoteTypePicker: View {
     }
 
     private var picker: some View {
-        let current = model.settings.anki.model
+        let current = draftSelection?.wrappedValue ?? model.settings.anki.model
         return Picker("Note Type", selection: Binding(
             get: { current },
             set: { name in
                 guard name != current else { return }
+                draftSelection?.wrappedValue = name
                 model.settings.anki.model = name
                 Task {
                     await model.selectNoteType(name)

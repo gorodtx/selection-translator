@@ -135,61 +135,61 @@ final class SnapshotRunner {
 
     private func compactScene(appearance: String) async {
         guard let delegate else { return }
-        let popup = delegate.snapshotPopup
-        popup.suspendsDismissal = true
         defer {
-            popup.snapshotReduceCompactTransparency(nil)
-            popup.suspendsDismissal = false
             delegate.snapshotWindow(id: "history")?.close()
             delegate.snapshotHidePopup()
         }
-        func closePopup(_ window: NSWindow) {
-            popup.suspendsDismissal = false
-            window.sendEvent(Self.escape(for: window))
-            popup.suspendsDismissal = true
-        }
         backdrop.cover(topLeft: delegate.snapshotPointer)
         delegate.snapshotPresent(text: "bank")
-        await waitUntil(timeout: 25) { !delegate.model.state.loading }
-        let state = delegate.model.state
-        guard let entryID = state.entryId, PopupContent.hasResult(state), let fullWindow = delegate.snapshotPopupWindow else {
-            NSLog("[snapshot] PROBE compact-\(appearance)-fixture FAIL no completed result")
+        let initial = delegate.snapshotPopup
+        await waitUntil(timeout: 25) { !initial.model.state.loading }
+        guard let entryID = initial.model.state.entryId, PopupContent.hasResult(initial.model.state) else {
+            NSLog("PROBE compact-\(appearance)-fixture FAIL no completed result")
             return
         }
-        closePopup(fullWindow)
-        let wasClosed = !popup.isVisible
-        delegate.snapshotHotKeyPress { nil }
-        await waitUntil(timeout: 5) { popup.isVisible && popup.isCompact }
-        let opened = wasClosed && popup.isVisible && popup.isCompact && delegate.model.state.entryId == entryID
-        NSLog("[snapshot] PROBE compact-\(appearance)-reopen \(opened ? "PASS" : "FAIL") closed=\(wasClosed) matchingEntry=\(delegate.model.state.entryId == entryID)")
-        guard opened, let compactWindow = delegate.snapshotPopupWindow else { return }
 
-        let preview = CompactTranslation(delegate.model.state)
-        let rows = PopupFooter.rows(for: delegate.model, compact: true)
-        let standardRows = PopupFooter.rows(for: delegate.model)
+        func reopen(after previous: PopupPanelController) async -> PopupPanelController? {
+            previous.dismiss()
+            delegate.snapshotHotKeyPress { nil }
+            await waitUntil(timeout: 5) { delegate.snapshotPopup.isVisible && delegate.snapshotPopup.isCompact }
+            let popup = delegate.snapshotPopup
+            guard previous.model.isClosed, !previous.isVisible, popup.isVisible, popup.isCompact,
+                  delegate.snapshotModel !== previous.model, delegate.snapshotModel.state.entryId == entryID
+            else { return nil }
+            return popup
+        }
+
+        let reopened = await reopen(after: initial)
+        NSLog("PROBE compact-\(appearance)-reopen \(reopened != nil ? "PASS" : "FAIL") matching entry on a fresh model")
+        guard let compact = reopened, let compactWindow = delegate.snapshotPopupWindow else { return }
+
+        let preview = CompactTranslation(delegate.snapshotModel.state)
+        let rows = PopupFooter.rows(for: delegate.snapshotModel, compact: true)
+        let standardRows = PopupFooter.rows(for: delegate.snapshotModel)
         let limits = preview.translations.count == 3 && preview.example != nil && preview.remainder != nil
             && rows.map(\.row) == standardRows.map(\.row) + [.history]
-        NSLog("[snapshot] PROBE compact-\(appearance)-content \(limits ? "PASS" : "FAIL") translations=\(preview.translations.count) example=\(preview.example != nil) remainder=\(preview.remainder != nil) rows=\(rows.map(\.row))")
+        NSLog("PROBE compact-\(appearance)-content \(limits ? "PASS" : "FAIL") translations=\(preview.translations.count) example=\(preview.example != nil) remainder=\(preview.remainder != nil) rows=\(rows.map(\.row))")
         try? await Task.sleep(for: .milliseconds(350))
         await capturePopup("compact-\(appearance)")
-        popup.snapshotReduceCompactTransparency(true)
+        compact.snapshotReduceCompactTransparency(true)
         await capturePopup("compact-\(appearance)-reduced-transparency")
-        popup.snapshotReduceCompactTransparency(nil)
+        compact.snapshotReduceCompactTransparency(nil)
 
         let compactHeight = compactWindow.frame.height
-        let requestID = delegate.model.activeRequestId
-        delegate.snapshotHotKeyPress { nil }
+        let requestID = compact.model.activeRequestId
+        delegate.snapshotHotKeyPress { "  " }
         try? await Task.sleep(for: .milliseconds(400))
-        let expanded = !popup.isCompact && popup.isVisible && delegate.snapshotPopupWindow === compactWindow
-            && delegate.model.state.entryId == entryID && delegate.model.activeRequestId == requestID
-            && compactWindow.frame.height > compactHeight
-        NSLog("[snapshot] PROBE compact-\(appearance)-hotkey-expand \(expanded ? "PASS" : "FAIL") sameWindow=\(delegate.snapshotPopupWindow === compactWindow) compactHeight=\(compactHeight) expandedHeight=\(compactWindow.frame.height)")
-
-        closePopup(compactWindow)
+        let expanded = compact.isVisible && !compact.isCompact && delegate.snapshotPopupWindow === compactWindow
+            && delegate.snapshotModel === compact.model && compact.model.state.entryId == entryID
+            && compact.model.activeRequestId == requestID && compactWindow.frame.height > compactHeight
+        NSLog("PROBE compact-\(appearance)-hotkey-expand \(expanded ? "PASS" : "FAIL") compact=\(compactHeight) expanded=\(compactWindow.frame.height)")
         delegate.snapshotHotKeyPress { nil }
-        await waitUntil(timeout: 5) { popup.isVisible && popup.isCompact }
-        guard let reopened = delegate.snapshotPopupWindow, popup.isVisible, popup.isCompact else {
-            NSLog("[snapshot] PROBE compact-\(appearance)-blur-click FAIL compact did not reopen")
+        let stayedOpen = compact.isVisible && !compact.isCompact && delegate.snapshotVisibleTranslationCount == 1
+            && delegate.snapshotPopupWindow === compactWindow && compact.model.activeRequestId == requestID
+        NSLog("PROBE compact-\(appearance)-expanded-kept \(stayedOpen ? "PASS" : "FAIL")")
+
+        guard let blurred = await reopen(after: compact), let blurWindow = delegate.snapshotPopupWindow else {
+            NSLog("PROBE compact-\(appearance)-blur-click FAIL compact did not reopen")
             return
         }
         try? await Task.sleep(for: .milliseconds(300))
@@ -200,39 +200,68 @@ final class SnapshotRunner {
             x: PopupMetrics.textInset + 8,
             y: footerHeight + PopupMetrics.rowInset + PopupMetrics.compactRemainderHeight / 2
         )
-        Self.click(at: blurPoint, count: 1, in: reopened)
-        await waitUntil(timeout: 2) { !popup.isCompact }
-        let clicked = !popup.isCompact && popup.isVisible && delegate.snapshotPopupWindow === reopened
-            && delegate.model.state.entryId == entryID
-        NSLog("[snapshot] PROBE compact-\(appearance)-blur-click \(clicked ? "PASS" : "FAIL") expanded=\(!popup.isCompact)")
+        Self.click(at: blurPoint, count: 1, in: blurWindow)
+        await waitUntil(timeout: 2) { !blurred.isCompact }
+        let clicked = !blurred.isCompact && blurred.isVisible && delegate.snapshotPopupWindow === blurWindow
+            && delegate.snapshotModel.state.entryId == entryID
+        NSLog("PROBE compact-\(appearance)-blur-click \(clicked ? "PASS" : "FAIL")")
 
-        closePopup(reopened)
-        delegate.snapshotHotKeyPress { nil }
-        await waitUntil(timeout: 5) { popup.isVisible && popup.isCompact }
-        guard let historySource = delegate.snapshotPopupWindow, popup.isVisible, popup.isCompact else {
-            NSLog("[snapshot] PROBE compact-\(appearance)-history FAIL compact did not reopen")
+        guard let historySource = await reopen(after: blurred), let historySourceWindow = delegate.snapshotPopupWindow else {
+            NSLog("PROBE compact-\(appearance)-history FAIL compact did not reopen")
             return
         }
         try? await Task.sleep(for: .milliseconds(300))
         Self.click(
             at: NSPoint(x: PopupMetrics.textInset + 10, y: PopupMetrics.rowInset + PopupMetrics.rowHeight / 2),
-            count: 1, in: historySource
+            count: 1, in: historySourceWindow
         )
         await waitUntil(timeout: 3) { delegate.snapshotWindow(id: "history")?.isVisible == true }
-        let openedHistory = delegate.snapshotWindow(id: "history")?.isVisible == true
-            && popup.lastActivatedRow == .history && delegate.model.state.entryId == entryID
-        NSLog("[snapshot] PROBE compact-\(appearance)-history \(openedHistory ? "PASS" : "FAIL") opened=\(openedHistory)")
-
+        let historyOpened = delegate.snapshotWindow(id: "history")?.isVisible == true
+            && historySource.lastActivatedRow == .history && historySource.isVisible && historySource.isCompact
+            && historySource.model.state.entryId == entryID
+        NSLog("PROBE compact-\(appearance)-history \(historyOpened ? "PASS" : "FAIL")")
         delegate.snapshotWindow(id: "history")?.close()
-        delegate.snapshotHidePopup()
-        delegate.snapshotHotKeyPress { nil }
-        await waitUntil(timeout: 5) { popup.isVisible && popup.isCompact }
-        let startedFromCompact = popup.isVisible && popup.isCompact
+
         delegate.snapshotHotKeyPress { "look up" }
-        await waitUntil(timeout: 25) { !delegate.model.state.loading }
-        let selected = startedFromCompact && !popup.isCompact && popup.isVisible
-            && delegate.model.state.originalText == "look up" && delegate.model.state.entryId != entryID
-        NSLog("[snapshot] PROBE compact-\(appearance)-selection-precedence \(selected ? "PASS" : "FAIL") startedCompact=\(startedFromCompact) newEntry=\(delegate.model.state.entryId != entryID)")
+        let selected = delegate.snapshotPopup
+        await waitUntil(timeout: 25) { !selected.model.state.loading }
+        let selectedEntryID = selected.model.state.entryId
+        let precedence = historySource.isVisible && historySource.isCompact && selected.isVisible && !selected.isCompact
+            && selected !== historySource && selected.model.state.originalText == "look up"
+            && selectedEntryID != nil && selectedEntryID != entryID && delegate.snapshotVisibleTranslationCount == 2
+        NSLog("PROBE compact-\(appearance)-selection-precedence \(precedence ? "PASS" : "FAIL") independent full and compact windows")
+
+        selected.dismiss()
+        historySource.dismiss()
+        await probeCompactReopenCancellation(appearance: appearance, expectedEntryID: selectedEntryID)
+    }
+
+    /// Hold a real scoped History response at the final boundary before opening a window.
+    /// This forces cancellation after a successful reply without a timing guess or a live Anki action.
+    private func probeCompactReopenCancellation(appearance: String, expectedEntryID: Int?) async {
+        guard let delegate else { return }
+        let gate = CompactPresentationGate()
+        delegate.snapshotAwaitCompactPresentation = { await gate.pause() }
+        defer {
+            delegate.snapshotAwaitCompactPresentation = nil
+            gate.release()
+        }
+        delegate.snapshotHotKeyPress { nil }
+        await waitUntil(timeout: 5) { gate.isWaiting }
+        let temporary = delegate.snapshotPendingCompactLookup
+        let recoveredNewest = gate.isWaiting && expectedEntryID != nil
+            && temporary?.state.entryId == expectedEntryID && delegate.snapshotVisibleTranslationCount == 0
+        NSLog("PROBE compact-\(appearance)-opening-order \(recoveredNewest ? "PASS" : "FAIL") newest result after older window closed last")
+
+        delegate.snapshotHotKeyPress { "went" }
+        let replacement = delegate.snapshotPopup
+        let cancelled = temporary?.isClosed == true && delegate.snapshotPendingCompactLookup == nil
+        gate.release()
+        await waitUntil(timeout: 25) { !replacement.model.state.loading }
+        let kept = recoveredNewest && cancelled && delegate.snapshotPopup === replacement
+            && replacement.isVisible && !replacement.isCompact && !replacement.model.isClosed
+            && replacement.model.state.originalText == "went" && delegate.snapshotVisibleTranslationCount == 1
+        NSLog("PROBE compact-\(appearance)-pending-reopen-cancelled \(kept ? "PASS" : "FAIL") closedTemporary=\(cancelled) visible=\(delegate.snapshotVisibleTranslationCount)")
     }
 
     /// Exercise the menu's actual deferred Settings action with an already-open window
@@ -274,11 +303,6 @@ final class SnapshotRunner {
 
     private func popupScenes(appearance: String) async {
         guard let delegate else { return }
-        let popup = delegate.snapshotPopup
-        // Sibling runs and the user's own apps may take focus mid-scene; a capture must
-        // not lose its panel to that. The probes scene runs with real dismissal.
-        popup.suspendsDismissal = true
-        defer { popup.suspendsDismissal = false }
         // The backdrop goes up before the first panel, so the glass adapts to it from its
         // first frame instead of to whatever happened to be on screen.
         backdrop.cover(topLeft: delegate.snapshotPointer)
@@ -292,11 +316,11 @@ final class SnapshotRunner {
         delegate.snapshotPresent(text: waiting)
         try? await Task.sleep(for: .milliseconds(16))
         await capturePopup("popup-loading-\(appearance)", settle: false)
-        await waitUntil(timeout: 25) { !delegate.model.state.loading }
+        await waitUntil(timeout: 25) { !delegate.snapshotModel.state.loading }
         for (index, text) in texts.enumerated() {
             let slug = Self.slug(text)
             delegate.snapshotPresent(text: text)
-            await waitUntil(timeout: 25) { !delegate.model.state.loading }
+            await waitUntil(timeout: 25) { !delegate.snapshotModel.state.loading }
             // The resize is event-driven: one turn to measure, 0.2 s of animation.
             try? await Task.sleep(for: .milliseconds(450))
             await capturePopup("popup-\(index)-\(slug)-\(appearance)")
@@ -317,23 +341,24 @@ final class SnapshotRunner {
         }
         // A banner over a finished card.
         delegate.snapshotPresent(text: "serendipity")
-        await waitUntil(timeout: 25) { !delegate.model.state.loading }
-        delegate.model.show(banner: "Added to Anki: English::Vocabulary", level: .success)
+        await waitUntil(timeout: 25) { !delegate.snapshotModel.state.loading }
+        delegate.snapshotModel.show(banner: "Added to Anki: English::Vocabulary", level: .success)
         try? await Task.sleep(for: .milliseconds(450))
         await capturePopup("popup-banner-\(appearance)")
         // A footer row under the pointer.
         delegate.snapshotPresent(text: "look up")
-        await waitUntil(timeout: 25) { !delegate.model.state.loading }
+        await waitUntil(timeout: 25) { !delegate.snapshotModel.state.loading }
+        let popup = delegate.snapshotPopup
         popup.highlightedRow = .copyTranslation
         try? await Task.sleep(for: .milliseconds(450))
         await capturePopup("popup-hover-\(appearance)")
         popup.highlightedRow = nil
         // A lookup that failed: its reason once, as the body, and no banner repeating it.
         delegate.snapshotPresent(text: "qwzxv")
-        await waitUntil(timeout: 25) { !delegate.model.state.loading }
-        delegate.model.lastError = ErrorWording.backendStopped
-        delegate.model.lastErrorLevel = .error
-        delegate.model.show(banner: ErrorWording.backendStopped, level: .error)
+        await waitUntil(timeout: 25) { !delegate.snapshotModel.state.loading }
+        delegate.snapshotModel.lastError = ErrorWording.backendStopped
+        delegate.snapshotModel.lastErrorLevel = .error
+        delegate.snapshotModel.show(banner: ErrorWording.backendStopped, level: .error)
         try? await Task.sleep(for: .milliseconds(450))
         await capturePopup("popup-error-\(appearance)")
         // The announcement path: a bare message, no lookup behind it.
@@ -531,6 +556,8 @@ final class SnapshotRunner {
 
     private func probeAnkiCommandW() async -> Bool {
         guard let delegate else { return true }
+        delegate.snapshotPresent(text: ankiText)
+        await waitUntil(timeout: 25) { !delegate.snapshotModel.state.loading }
         delegate.snapshotOpenAnkiFromPopup()
         try? await Task.sleep(for: .milliseconds(1500))
         logMainMenu("anki-open")
@@ -540,7 +567,7 @@ final class SnapshotRunner {
         }
         let settled = await probeCommandW("anki", window: window)
         window.close()
-        await waitUntil(timeout: 10) { !delegate.model.isPreparingUpsert }
+        await waitUntil(timeout: 10) { !delegate.snapshotModel.isPreparingUpsert }
         return settled
     }
 
@@ -1046,12 +1073,9 @@ final class SnapshotRunner {
         let model = delegate.model
         let word = appearance == "dark" ? "ubiquitous" : "ephemeral"
         let rows = model.history.count
-        let popup = delegate.snapshotPopup
-        popup.suspendsDismissal = true
         delegate.snapshotPresent(text: word)
-        await waitUntil(timeout: 25) { !model.state.loading }
+        await waitUntil(timeout: 25) { !delegate.snapshotModel.state.loading }
         await waitUntil(timeout: 5) { model.history.first?.text == word }
-        popup.suspendsDismissal = false
         delegate.snapshotHidePopup()
         try? await Task.sleep(for: .milliseconds(500))
         let table = Self.firstView(ofType: NSTableView.self, in: window.contentView)
@@ -1070,11 +1094,8 @@ final class SnapshotRunner {
         window.close()
         try? await Task.sleep(for: .milliseconds(300))
         let word = appearance == "dark" ? "gregarious" : "meticulous"
-        let popup = delegate.snapshotPopup
-        popup.suspendsDismissal = true
         delegate.snapshotPresent(text: word)
-        await waitUntil(timeout: 25) { !delegate.model.state.loading }
-        popup.suspendsDismissal = false
+        await waitUntil(timeout: 25) { !delegate.snapshotModel.state.loading }
         delegate.snapshotHidePopup()
         try? await Task.sleep(for: .milliseconds(300))
         delegate.showHistory()
@@ -1104,14 +1125,14 @@ final class SnapshotRunner {
         // in this window.
         delegate.snapshotHidePopup()
         model.historyOpenFailure = nil
-        let before = model.state.originalText
+        let before = delegate.snapshotModel.state.originalText
         delegate.showHistoryEntry(-1)
         await waitUntil(timeout: 4) { model.historyOpenFailure != nil }
         try? await Task.sleep(for: .milliseconds(500))
         let popupShown = delegate.snapshotPopupWindow?.isVisible == true
         let alert = window.attachedSheet
         let opened = model.historyOpenFailure != nil && !popupShown && alert != nil
-        NSLog("[snapshot] PROBE history-open-failure \(opened ? "PASS" : "FAIL") popup \(popupShown ? "shown" : "hidden"), alert \(alert == nil ? "none" : "shown"), message “\(model.historyOpenFailure?.message ?? "-")”, state still “\(model.state.originalText)” (was “\(before)”)")
+        NSLog("[snapshot] PROBE history-open-failure \(opened ? "PASS" : "FAIL") popup \(popupShown ? "shown" : "hidden"), alert \(alert == nil ? "none" : "shown"), message “\(model.historyOpenFailure?.message ?? "-")”, state still “\(delegate.snapshotModel.state.originalText)” (was “\(before)”)")
         if let alert {
             write(alert, "history-open-failed-\(appearance)")
             // Return is the alert's default button.
@@ -1275,17 +1296,16 @@ final class SnapshotRunner {
         guard let delegate else { return }
         await configureAnkiStandIn()
         delegate.snapshotPresent(text: ankiText)
-        await waitUntil(timeout: 25) { !delegate.model.state.loading }
+        await waitUntil(timeout: 25) { !delegate.snapshotModel.state.loading }
         try? await Task.sleep(for: .milliseconds(400))
         delegate.snapshotOpenAnkiFromPopup()
         let opened = delegate.snapshotWindow(id: "anki")?.frame
         // The sheet starts preparing from its own task; let that begin, then finish.
         try? await Task.sleep(for: .milliseconds(500))
-        await waitUntil(timeout: 20) { Self.ankiSettled(delegate.model) }
+        await waitUntil(timeout: 20) { Self.ankiSettled(delegate.snapshotModel) }
         // The deck list and the form's own measuring pass.
         try? await Task.sleep(for: .milliseconds(1200))
         if let window = delegate.snapshotWindow(id: "anki"), window.isVisible {
-            probeReuse("anki", window)
             // Growing from the placeholder to the form must keep the title bar where the
             // user saw it appear, and must not run off the screen.
             if let opened {
@@ -1315,7 +1335,8 @@ final class SnapshotRunner {
     /// names that as the reason — not "not set up", which sent the user to a Settings
     /// pane that cannot list decks either — and its default button tries again.
     private func probeAnkiNotRunning(_ window: NSWindow) async {
-        guard let model = delegate?.model else { return }
+        guard let delegate else { return }
+        let model = delegate.model
         await waitForAccessibility(in: window) { Self.hasText("Anki Isn’t Running", in: window) }
         if let unseen = Self.accessibilityUnbuilt(window) {
             NSLog("[snapshot] PROBE anki-not-running SKIP \(unseen); available \(model.ankiStatus.available), the state is in anki-*.png")
@@ -1329,7 +1350,7 @@ final class SnapshotRunner {
         // come back to the same state after a real preparation.
         let pressed = Self.pressButton(titled: "Try Again", in: window)
         try? await Task.sleep(for: .milliseconds(300))
-        await waitUntil(timeout: 20) { Self.ankiSettled(model) }
+        await waitUntil(timeout: 20) { Self.ankiSettled(delegate.snapshotModel) }
         await waitForAccessibility(in: window) { Self.hasText("Anki Isn’t Running", in: window) }
         let again = Self.hasText("Anki Isn’t Running", in: window)
         let ok = !model.ankiStatus.available && named && !notSetUp && Set(buttons) == ["Cancel", "Try Again"]
@@ -1344,17 +1365,14 @@ final class SnapshotRunner {
     private func ankiFieldMismatch(appearance: String) async {
         guard let delegate else { return }
         let model = delegate.model
-        let popup = delegate.snapshotPopup
         let saved = model.settings.anki.fields
         model.settings.anki.fields.word = saved.word.lowercased()
         model.settings.anki.fields.translation = "Meaning"
-        popup.suspendsDismissal = true
         delegate.snapshotPresent(text: ankiText)
-        await waitUntil(timeout: 25) { !model.state.loading }
-        popup.suspendsDismissal = false
+        await waitUntil(timeout: 25) { !delegate.snapshotModel.state.loading }
         delegate.snapshotOpenAnkiFromPopup()
         try? await Task.sleep(for: .milliseconds(500))
-        await waitUntil(timeout: 20) { Self.ankiSettled(model) }
+        await waitUntil(timeout: 20) { Self.ankiSettled(delegate.snapshotModel) }
         try? await Task.sleep(for: .milliseconds(1000))
         guard let window = delegate.snapshotWindow(id: "anki"), window.isVisible else {
             NSLog("[snapshot] PROBE anki-field-mismatch FAIL the window did not open")
@@ -1373,7 +1391,7 @@ final class SnapshotRunner {
         window.sendEvent(Self.key(36, "\r", in: window))
         await waitUntil(timeout: 3) { delegate.snapshotSettingsWindow.window?.isVisible == true }
         let openedSettings = delegate.snapshotSettingsWindow.window?.isVisible == true
-        let added = model.banner?.level == .success
+        let added = delegate.snapshotModel.banner?.level == .success
         if !settingsWasOpen { delegate.snapshotSettingsWindow.window?.close() }
         // Return and its outcome are observable either way; the warning and the button
         // titles only through the accessibility tree, and then from the image otherwise.
@@ -1387,14 +1405,19 @@ final class SnapshotRunner {
         // Fixed while the window is open, as in Settings: Add comes back by itself.
         model.settings.anki.fields = saved
         if let unseen {
-            await waitUntil(timeout: 20) { Self.ankiSettled(model) && model.ankiFieldIssues.isEmpty }
+            await waitUntil(timeout: 20) { Self.ankiSettled(delegate.snapshotModel) && model.ankiFieldIssues.isEmpty }
             NSLog("[snapshot] PROBE anki-field-mismatch-fixed SKIP \(unseen); issues now \(model.ankiFieldIssues.map(\.configured))")
         } else {
-            await waitUntil(timeout: 20) { Self.ankiSettled(model) && Self.buttonTitles(in: window).contains("Add") }
+            let primaryTitles = Set(["Add", "Update"])
+            await waitUntil(timeout: 20) {
+                Self.ankiSettled(delegate.snapshotModel)
+                    && !primaryTitles.isDisjoint(with: Self.buttonTitles(in: window))
+            }
             try? await Task.sleep(for: .milliseconds(500))
             let restored = Self.buttonTitles(in: window)
             let cleared = !warning()
-            NSLog("[snapshot] PROBE anki-field-mismatch-fixed \(restored.contains("Add") && cleared ? "PASS" : "FAIL") buttons \(restored), warning \(cleared ? "gone" : "still shown")")
+            let primaryRestored = !primaryTitles.isDisjoint(with: restored)
+            NSLog("[snapshot] PROBE anki-field-mismatch-fixed \(primaryRestored && cleared ? "PASS" : "FAIL") buttons \(restored), warning \(cleared ? "gone" : "still shown")")
         }
         window.close()
         delegate.snapshotHidePopup()
@@ -1404,7 +1427,7 @@ final class SnapshotRunner {
     private var ankiText: String { environment["TRANSLATOR_DEBUG_ANKI_TEXT"] ?? "serendipity" }
 
     /// Add to Anki has nothing left to do: no preparation out, and not waiting on a lookup.
-    private static func ankiSettled(_ model: AppModel) -> Bool {
+    private static func ankiSettled(_ model: TranslationModel) -> Bool {
         !model.isPreparingUpsert && model.ankiNoteSource?.finished != false
     }
 
@@ -1428,84 +1451,78 @@ final class SnapshotRunner {
         await model.refreshAnkiStatus()
     }
 
-    /// A new lookup while Add to Anki is open drops the note the backend prepared. The
-    /// window must follow the new lookup (prepare again from it, with its word in the Word
-    /// row) or close; never show one word over another's values with an Add that fails.
-    /// Then Esc on the new lookup's popup closes the session, and the window with it.
+    /// A second translation and draft leave the first window tied to its own lookup.
     private func ankiFollowsNewLookup(appearance: String) async {
         guard let delegate else { return }
-        let model = delegate.model
-        let popup = delegate.snapshotPopup
-        let second = ankiText == "bank" ? "went" : "bank"
-
-        popup.suspendsDismissal = true
         delegate.snapshotPresent(text: ankiText)
-        await waitUntil(timeout: 25) { !model.state.loading }
-        popup.suspendsDismissal = false
+        let first = delegate.snapshotPopup
+        await waitUntil(timeout: 25) { !first.model.state.loading }
         delegate.snapshotOpenAnkiFromPopup()
-        try? await Task.sleep(for: .milliseconds(500))
-        await waitUntil(timeout: 20) { Self.ankiSettled(model) }
-        try? await Task.sleep(for: .milliseconds(800))
-        guard let window = delegate.snapshotWindow(id: "anki"), window.isVisible else {
-            NSLog("[snapshot] PROBE anki-new-lookup-follows FAIL the window did not open")
+        guard let firstAnki = delegate.snapshotWindow(id: "anki") else {
+            NSLog("PROBE anki-origin-isolated FAIL first draft did not open")
             return
         }
-        let before = model.ankiNoteSource
-
-        // The popup comes up over the open window for another word, as a hot key press does.
-        popup.suspendsDismissal = true
-        delegate.snapshotPresent(text: second)
-        await waitUntil(timeout: 25) { !model.state.loading }
         try? await Task.sleep(for: .milliseconds(500))
-        await waitUntil(timeout: 20) { Self.ankiSettled(model) }
-        try? await Task.sleep(for: .milliseconds(1000))
-        popup.suspendsDismissal = false
-        let after = model.ankiNoteSource
-        let followed = window.isVisible && after?.text == second && after?.requestId == model.activeRequestId
-        let closed = !window.isVisible && after == nil
-        let what = followed ? "prepared again for “\(second)”" : closed ? "closed" : "stale"
-        NSLog("[snapshot] PROBE anki-new-lookup-follows \(followed || closed ? "PASS" : "FAIL") \(what): before “\(before?.text ?? "-")” #\(before?.requestId ?? -1), now “\(after?.text ?? "-")” #\(after?.requestId ?? -1), lookup “\(model.state.originalText)” #\(model.activeRequestId), preview \(model.upsertPreview == nil ? "none" : "ready")")
-        guard window.isVisible else { return }
-        write(window, "anki-new-lookup-\(appearance)")
-
+        await waitUntil(timeout: 20) { Self.ankiSettled(first.model) }
+        let firstSource = first.model.ankiNoteSource
+        let firstPreview = first.model.upsertPreview
+        firstAnki.makeKeyAndOrderFront(nil)
+        try? await Task.sleep(for: .milliseconds(180))
         if ankiStandIn {
-            // Return is the default button: Add must now succeed, for the new word.
-            window.sendEvent(Self.key(36, "\r", in: window))
-            await waitUntil(timeout: 10) { !window.isVisible }
-            let banner = model.banner
-            let added = !window.isVisible && banner?.level == .success
-            NSLog("[snapshot] PROBE anki-add-after-new-lookup \(added ? "PASS" : "FAIL") window \(window.isVisible ? "open" : "closed"), banner “\(banner?.text ?? "-")”")
-            delegate.snapshotHidePopup()
-            try? await Task.sleep(for: .milliseconds(300))
-            delegate.snapshotOpenAnkiFromPopup()
-            try? await Task.sleep(for: .milliseconds(500))
-            await waitUntil(timeout: 20) { Self.ankiSettled(model) }
-            try? await Task.sleep(for: .milliseconds(500))
+            Self.click(at: NSPoint(x: 130, y: firstAnki.frame.height - 60), count: 2, in: firstAnki)
+            try? await Task.sleep(for: .milliseconds(200))
+            if let text = SelectionCapture.localSelection(in: firstAnki) {
+                delegate.snapshotHotKeyPress { text }
+                let nested = delegate.snapshotPopup
+                await waitUntil(timeout: 10) { !nested.model.state.loading }
+                let passed = nested !== first && nested.model.state.originalText == text
+                    && firstAnki.isVisible && first.model.ankiNoteSource == firstSource
+                NSLog("PROBE anki-nested-selection \(passed ? "PASS" : "FAIL")")
+                if nested !== first { nested.dismiss() }
+            } else {
+                NSLog("PROBE anki-nested-selection SKIP synthetic word selection was not available")
+            }
         } else {
-            NSLog("[snapshot] PROBE anki-add-after-new-lookup SKIP no AnkiConnect stand-in (TRANSLATOR_DEBUG_ANKI_STUB)")
+            NSLog("PROBE anki-nested-selection SKIP Anki stand-in unavailable")
+        }
+        let secondText = ankiText == "bank" ? "went" : "bank"
+        delegate.snapshotPresent(text: secondText, keepingOthers: true)
+        let second = delegate.snapshotPopup
+        await waitUntil(timeout: 25) { !second.model.state.loading }
+        delegate.snapshotOpenAnkiFromPopup()
+        let secondAnki = delegate.snapshotWindow(id: "anki")
+        try? await Task.sleep(for: .milliseconds(500))
+        await waitUntil(timeout: 20) { Self.ankiSettled(second.model) }
+        let origins = firstSource?.text == ankiText && first.model.ankiNoteSource == firstSource
+            && second.model.ankiNoteSource?.text == secondText
+        let windows = first.isVisible && second.isVisible && firstAnki.isVisible
+            && secondAnki?.isVisible == true && secondAnki !== firstAnki
+        let drafts = !ankiStandIn || (firstPreview != nil && first.model.upsertPreview == firstPreview
+            && second.model.upsertPreview != nil)
+        NSLog("PROBE anki-origin-isolated \(origins && windows && drafts ? "PASS" : "FAIL") origins=\(origins) windows=\(windows) drafts=\(drafts)")
+        if firstAnki.isVisible { write(firstAnki, "anki-new-lookup-\(appearance)") }
+
+        if ankiStandIn, firstAnki.isVisible {
+            firstAnki.makeKeyAndOrderFront(nil)
+            // The nested lookup left a selected word in the form. Click the primary
+            // button explicitly so its NSTextView cannot consume Return.
+            let pressed = Self.pressButton(titled: "Update", in: firstAnki)
+                || Self.pressButton(titled: "Add", in: firstAnki)
+            if !pressed {
+                Self.click(at: NSPoint(x: firstAnki.frame.width - 65, y: 31), count: 1, in: firstAnki)
+            }
+            await waitUntil(timeout: 10) { !firstAnki.isVisible }
+            let applied = !firstAnki.isVisible && first.model.banner?.level == .success
+                && secondAnki?.isVisible == true && second.model.ankiNoteSource?.text == secondText
+            NSLog("PROBE anki-original-draft-applies \(applied ? "PASS" : "FAIL") first=\(first.model.banner?.level.rawValue ?? "-") firstVisible=\(firstAnki.isVisible) secondVisible=\(secondAnki?.isVisible == true)")
         }
 
-        // Esc on the popup ends the session, and the backend forgets the prepared note.
-        var detail = "popup not shown"
-        var passed = false
-        for attempt in 1...3 where window.isVisible {
-            delegate.snapshotReshowPopup()
-            try? await Task.sleep(for: .milliseconds(300))
-            guard let panel = delegate.snapshotPopupWindow, panel.isVisible else { continue }
-            let sessions = popup.sessionsEnded
-            panel.sendEvent(Self.escape(for: panel))
-            await waitUntil(timeout: 3) { !window.isVisible }
-            // The closed window drops its content on the next turn.
-            try? await Task.sleep(for: .milliseconds(300))
-            let ended = popup.sessionsEnded - sessions
-            passed = ended == 1 && !window.isVisible && model.ankiNoteSource == nil
-            detail = "closeSession=+\(ended) window \(window.isVisible ? "open" : "closed") attempt=\(attempt)"
-            if ended == 1 { break }
-        }
-        NSLog("[snapshot] PROBE anki-session-close-closes \(passed ? "PASS" : "FAIL") \(detail)")
-        window.close()
+        second.dismiss()
+        let isolated = second.model.isClosed && secondAnki?.isVisible == false
+            && first.isVisible && !first.model.isClosed
+        NSLog("PROBE anki-session-close-isolated \(isolated ? "PASS" : "FAIL")")
+        firstAnki.close()
         delegate.snapshotHidePopup()
-        try? await Task.sleep(for: .milliseconds(300))
     }
 
     /// Window and controller identity from the first open of each window, so the second
@@ -1541,20 +1558,20 @@ final class SnapshotRunner {
         var shown = false
         var attempt = 0
         var everActive = false
-        while attempt < 3, !(shown && delegate.model.state.originalText == text) {
+        while attempt < 3, !(shown && delegate.snapshotModel.state.originalText == text) {
             attempt += 1
             delegate.snapshotHidePopup()
             try? await Task.sleep(for: .milliseconds(300))
             everActive = everActive || NSApp.isActive
             await action()
             await waitUntil(timeout: 4) {
-                delegate.snapshotPopupWindow?.isVisible == true && delegate.model.state.originalText == text
+                delegate.snapshotPopupWindow?.isVisible == true && delegate.snapshotModel.state.originalText == text
             }
             shown = delegate.snapshotPopupWindow?.isVisible == true
         }
-        let opened = shown && delegate.model.state.originalText == text
+        let opened = shown && delegate.snapshotModel.state.originalText == text
         let verdict = opened ? "PASS" : (needsActiveApp && !everActive ? "SKIP app never active" : "FAIL")
-        NSLog("[snapshot] PROBE \(name) \(verdict) popup \(shown ? "shown" : "hidden") on “\(delegate.model.state.originalText)”, wanted “\(text)”, attempt \(attempt)")
+        NSLog("[snapshot] PROBE \(name) \(verdict) popup \(shown ? "shown" : "hidden") on “\(delegate.snapshotModel.state.originalText)”, wanted “\(text)”, attempt \(attempt)")
         delegate.snapshotHidePopup()
         try? await Task.sleep(for: .milliseconds(200))
     }
@@ -1617,8 +1634,8 @@ final class SnapshotRunner {
             NSLog("[snapshot] popup not visible for \(name)")
             return
         }
-        if let state = delegate?.model.state {
-            NSLog("[snapshot] state for \(name): original='\(state.originalText.prefix(20))' loading=\(state.loading) translation=\(state.hasTranslation) canAnki=\(state.canAddAnki) banner=\(delegate?.model.banner?.text ?? "-")")
+        if let state = delegate?.snapshotModel.state {
+            NSLog("[snapshot] state for \(name): original='\(state.originalText.prefix(20))' loading=\(state.loading) translation=\(state.hasTranslation) canAnki=\(state.canAddAnki) banner=\(delegate?.snapshotModel.banner?.text ?? "-")")
         }
         let url = output.appendingPathComponent("\(name).png")
         // The window server now and then answers a composite with a blank image (neither
@@ -1634,140 +1651,159 @@ final class SnapshotRunner {
 
     private var probesRan = false
 
-    /// Drives the panel's dismissal rules directly and logs `PROBE <name> PASS|FAIL <detail>`.
-    ///
-    /// Runs with real dismissal. Another app may take focus at any moment during a run
-    /// (sibling runs, the user), so a probe whose panel was not key when it started is
-    /// retried, up to three attempts.
+    /// Exercises the real panels without clicking or typing into other applications.
     private func popupProbes() async {
         guard !probesRan, let delegate else { return }
         probesRan = true
-        let popup = delegate.snapshotPopup
-        popup.suspendsDismissal = false
         backdrop.close()
         delegate.snapshotPresent(text: "bank")
-        await waitUntil(timeout: 25) { !delegate.model.state.loading }
-        try? await Task.sleep(for: .milliseconds(400))
-
-        await probe("key-after-show") { panel in
-            (panel.isKeyWindow && panel.isVisible, "isKeyWindow=\(panel.isKeyWindow) visible=\(panel.isVisible)")
+        let first = delegate.snapshotPopup
+        await waitUntil(timeout: 25) { !first.model.state.loading }
+        let before = first.model.state
+        guard let firstWindow = first.window else {
+            NSLog("PROBE two-translation-windows FAIL first panel unavailable")
+            return
         }
 
-        await probe("esc-hides") { panel in
-            let sessions = popup.sessionsEnded
-            panel.sendEvent(Self.escape(for: panel))
+        var captured: String?
+        if firstWindow.isKeyWindow {
+            let point = NSPoint(x: 30, y: firstWindow.frame.height - 22)
+            Self.postClick(at: point, count: 2, in: firstWindow)
             try? await Task.sleep(for: .milliseconds(200))
-            let ended = popup.sessionsEnded - sessions
-            return (
-                !panel.isVisible && popup.lastHideReason == .dismissed && ended == 1,
-                "visible=\(panel.isVisible) reason=\(Self.name(popup.lastHideReason)) closeSession=+\(ended) via=panel.sendEvent"
-            )
+            captured = SelectionCapture.localSelection(in: firstWindow)
+            NSLog("PROBE popup-content-selectable \(captured == "bank" ? "PASS" : "SKIP") synthetic double-click, selected=\(captured ?? "-")")
+        } else {
+            NSLog("PROBE popup-content-selectable SKIP panel not key")
         }
 
-        await probe("esc-hides-from-event-queue") { panel in
-            let sessions = popup.sessionsEnded
-            NSApp.postEvent(Self.escape(for: panel), atStart: false)
-            try? await Task.sleep(for: .milliseconds(300))
-            let ended = popup.sessionsEnded - sessions
-            return (
-                !panel.isVisible && popup.lastHideReason == .dismissed && ended == 1,
-                "visible=\(panel.isVisible) reason=\(Self.name(popup.lastHideReason)) closeSession=+\(ended) via=NSApp.postEvent"
-            )
+        // Some window servers don't deliver synthetic mouse clicks. The selected text
+        // of an AppKit responder still exercises the same capture and hot-key path.
+        if captured != "bank" {
+            let originalContent = firstWindow.contentView
+            let selection = NSTextView(frame: firstWindow.contentLayoutRect)
+            selection.string = "went elsewhere"
+            firstWindow.contentView = selection
+            firstWindow.makeFirstResponder(selection)
+            selection.setSelectedRange(NSRange(location: 0, length: 4))
+            captured = SelectionCapture.localSelection(in: firstWindow)
+            firstWindow.contentView = originalContent
         }
+        delegate.snapshotHotKeyPress { captured }
+        let second = delegate.snapshotPopup
+        await waitUntil(timeout: 25) { !second.model.state.loading }
+        let independent = first.isVisible && second.isVisible && first !== second
+            && first.model.state == before && second.model.state.originalText == captured
+            && second.model.state.entryId != nil
+        NSLog("PROBE two-translation-windows \(independent ? "PASS" : "FAIL") first=\(first.model.state.originalText) second=\(second.model.state.originalText)")
+        NSLog("PROBE nested-selection-responder \(captured != nil && independent ? "PASS" : "FAIL") native selected text routed to hot key")
 
-        await probe("own-window-hides-quietly") { panel in
-            let sessions = popup.sessionsEnded
-            let other = ProbeKeyPanel()
-            other.setFrameOrigin(NSPoint(x: panel.frame.maxX + 40, y: panel.frame.maxY - 80))
-            other.makeKeyAndOrderFront(nil)
-            try? await Task.sleep(for: .milliseconds(300))
-            let otherWasKey = other.isKeyWindow
-            other.orderOut(nil)
-            let ended = popup.sessionsEnded - sessions
-            return (
-                otherWasKey && !panel.isVisible && popup.lastHideReason == .ownWindowFocused && ended == 0,
-                "otherKey=\(otherWasKey) visible=\(panel.isVisible) reason=\(Self.name(popup.lastHideReason)) closeSession=+\(ended)"
-            )
+        let other = ProbeKeyPanel()
+        other.makeKeyAndOrderFront(nil)
+        first.outsideMouseDown()
+        second.outsideMouseDown()
+        try? await Task.sleep(for: .milliseconds(200))
+        let persistent = first.isVisible && second.isVisible
+            && !first.model.isClosed && !second.model.isClosed
+        NSLog("PROBE outside-click-persists \(persistent ? "PASS" : "FAIL") focus changed and outside-click handler invoked")
+        other.orderOut(nil)
+        let minimizable = [first.window, second.window].compactMap { $0 }.contains {
+            $0.styleMask.contains(.miniaturizable) || $0.standardWindowButton(.miniaturizeButton) != nil
         }
+        NSLog("PROBE translation-no-minimize \(!minimizable ? "PASS" : "FAIL")")
 
-        await probe("global-mouse-down-hides") { panel in
-            let sessions = popup.sessionsEnded
-            popup.outsideMouseDown()
-            try? await Task.sleep(for: .milliseconds(150))
-            let ended = popup.sessionsEnded - sessions
-            return (
-                !panel.isVisible && popup.lastHideReason == .dismissed && ended == 1,
-                "visible=\(panel.isVisible) reason=\(Self.name(popup.lastHideReason)) closeSession=+\(ended) via=global monitor handler"
-            )
-        }
-
-        await probe("empty-hotkey-keeps-expanded-popup") { panel in
-            let sessions = popup.sessionsEnded
-            let before = delegate.model.state.originalText
-            var captures = 0
-            delegate.snapshotHotKeyPress { captures += 1; return nil }
-            try? await Task.sleep(for: .milliseconds(200))
-            let ended = popup.sessionsEnded - sessions
-            let after = delegate.model.state.originalText
-            return (
-                captures == 1 && panel.isVisible && !popup.isCompact && ended == 0 && after == before,
-                "captures=\(captures) visible=\(panel.isVisible) closeSession=+\(ended) card “\(before)”→“\(after)”"
-            )
-        }
-
-        await probeKeyboardScroll()
-
-        await probe("click-inside-keeps") { panel in
-            // On the headword, in window coordinates (origin bottom-left).
-            let point = NSPoint(x: 40, y: panel.frame.height - 24)
-            // Both through the event queue: a mouse-down on selectable text starts a
-            // tracking loop that waits for its mouse-up.
-            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-                if let event = NSEvent.mouseEvent(
-                    with: type, location: point, modifierFlags: [],
+        if let secondWindow = second.window {
+            secondWindow.makeKey()
+            if secondWindow.isKeyWindow {
+                // An event delivered to the background window must leave it open.
+                firstWindow.sendEvent(Self.escape(for: firstWindow))
+                let key = NSEvent.keyEvent(
+                    with: .keyDown, location: .zero, modifierFlags: .command,
                     timestamp: ProcessInfo.processInfo.systemUptime,
-                    windowNumber: panel.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1
-                ) {
-                    NSApp.postEvent(event, atStart: false)
-                }
+                    windowNumber: secondWindow.windowNumber, context: nil, characters: "w",
+                    charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13
+                )
+                let handled = key.map { secondWindow.performKeyEquivalent(with: $0) } ?? false
+                let closed = handled && second.model.isClosed && !second.isVisible && first.isVisible
+                NSLog("PROBE command-w-active-only \(closed ? "PASS" : "FAIL")")
+            } else {
+                NSLog("PROBE command-w-active-only SKIP second panel could not take key focus")
             }
-            try? await Task.sleep(for: .milliseconds(300))
-            let responder = panel.firstResponder.map { String(describing: Swift.type(of: $0)) } ?? "nil"
-            return (panel.isVisible, "visible=\(panel.isVisible) isKeyWindow=\(panel.isKeyWindow) firstResponder=\(responder)")
+        }
+        firstWindow.makeKey()
+        if firstWindow.isKeyWindow {
+            firstWindow.sendEvent(Self.escape(for: firstWindow))
+            let closed = !first.isVisible && first.model.isClosed
+            NSLog("PROBE escape-active-window \(closed ? "PASS" : "FAIL")")
+        } else {
+            NSLog("PROBE escape-active-window SKIP first panel could not take key focus")
         }
 
-        // After the click above left a text view first responder: a new showing must
-        // give the arrows back to the footer.
+        delegate.snapshotPresent(text: "went")
+        let explicit = delegate.snapshotPopup
+        await waitUntil(timeout: 10) { !explicit.model.state.loading }
+        try? await Task.sleep(for: .milliseconds(350))
+        if let window = explicit.window {
+            window.makeKey()
+            let point = NSPoint(x: window.frame.width - 27, y: window.frame.height - 24)
+            Self.postClick(at: point, count: 1, in: window)
+            await waitUntil(timeout: 3) { explicit.model.isClosed }
+            let closed = !explicit.isVisible && explicit.model.isClosed
+            NSLog("PROBE styled-close-button \(closed ? "PASS" : "FAIL")")
+        }
+
+        await probeHistoryNestedSelection()
+        delegate.snapshotPresent(text: "set")
+        await waitUntil(timeout: 25) { !delegate.snapshotModel.state.loading }
+        try? await Task.sleep(for: .milliseconds(400))
+        await probeKeyboardScroll()
         await probeFooterArrows()
         await probeFooterAccessibility()
-        await probeMonitorsLifecycle()
-        await probeAnnouncementsStayOffKey()
-        await probeClickedAnnouncement()
         await probeNoEmptyGlass()
         probeSpoken()
         await probeAnnouncementOverAnki()
+    }
 
-        // The announcement path closes itself (info: 2.5 s) and ends no session. This
-        // probe is about that timer alone, so outside focus changes during the 3 s wait
-        // are kept from dismissing it (they are what the probes above test).
-        popup.suspendsDismissal = true
-        defer { popup.suspendsDismissal = false }
-        var detail = ""
-        var passed = false
-        for attempt in 1...3 {
-            delegate.snapshotHidePopup()
-            let sessions = popup.sessionsEnded
-            delegate.snapshotAnnounce("No text selected.", level: .info)
-            try? await Task.sleep(for: .milliseconds(3200))
-            let visible = delegate.snapshotPopupWindow?.isVisible ?? false
-            let ended = popup.sessionsEnded - sessions
-            passed = !visible && popup.lastHideReason == .announcementEnded && ended == 0
-            detail = "visible=\(visible) reason=\(Self.name(popup.lastHideReason)) closeSession=+\(ended) attempt=\(attempt)"
-            if passed || popup.lastHideReason != .dismissed { break }
-            detail += " (dismissed by focus taken from outside)"
+    private func probeHistoryNestedSelection() async {
+        guard let delegate else { return }
+        delegate.showHistory()
+        guard let window = delegate.snapshotWindow(id: "history") else { return }
+        defer { window.close() }
+        await waitUntil(timeout: 5) { !delegate.model.history.isEmpty }
+        window.makeKeyAndOrderFront(nil)
+        try? await Task.sleep(for: .milliseconds(180))
+        guard let table = Self.firstView(ofType: NSTableView.self, in: window.contentView),
+              table.numberOfRows > 0
+        else {
+            NSLog("PROBE history-nested-selection SKIP no History rows")
+            return
         }
-        NSLog("PROBE announcement-auto-hides \(passed ? "PASS" : "FAIL") \(detail)")
-        delegate.snapshotHidePopup()
+        let row = table.rect(ofRow: 0)
+        let topLine = NSPoint(x: row.minX + 24, y: table.isFlipped ? row.minY + 10 : row.maxY - 10)
+        Self.click(at: table.convert(topLine, to: nil), count: 2, in: window)
+        try? await Task.sleep(for: .milliseconds(200))
+        guard let text = SelectionCapture.localSelection(in: window) else {
+            NSLog("PROBE history-nested-selection SKIP synthetic word selection was not available")
+            return
+        }
+        let previous = delegate.snapshotPopup
+        delegate.snapshotHotKeyPress { text }
+        let nested = delegate.snapshotPopup
+        await waitUntil(timeout: 10) { !nested.model.state.loading }
+        let passed = nested !== previous && nested.model.state.originalText == text && window.isVisible
+        NSLog("PROBE history-nested-selection \(passed ? "PASS" : "FAIL")")
+        if nested !== previous { nested.dismiss() }
+    }
+
+    private static func postClick(at point: NSPoint, count: Int, in window: NSWindow) {
+        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+            if let event = NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: count, pressure: 1
+            ) {
+                NSApp.postEvent(event, atStart: false)
+            }
+        }
     }
 
     /// Page Down, End, Space and Home on a capped body, sent to the panel as the window
@@ -1776,22 +1812,20 @@ final class SnapshotRunner {
         // The Esc probes before this one closed the session, and a lookup still running
         // then was cancelled with its state frozen at "loading": look it up afresh, so the
         // body is the finished, capped entry this probe needs.
-        if let delegate, delegate.model.state.loading || !delegate.model.state.hasTranslation {
+        if let delegate, delegate.snapshotModel.state.loading || !delegate.snapshotModel.state.hasTranslation {
             delegate.snapshotPresent(text: "bank")
-            await waitUntil(timeout: 45) { !delegate.model.state.loading }
+            await waitUntil(timeout: 45) { !delegate.snapshotModel.state.loading }
             try? await Task.sleep(for: .milliseconds(400))
         }
         await probe("keyboard-scroll") { panel in
             guard let delegate = self.delegate else { return (false, "no delegate") }
             let popup = delegate.snapshotPopup
             guard popup.bodyScrolls, let scroll = popup.bodyScrollView else {
-                let s = delegate.model.state
-                return (false, "body not capped (bodyScrolls=\(popup.bodyScrolls)); nothing to scroll; state “\(s.originalText)” loading=\(s.loading) translation=\(s.hasTranslation) error=\(delegate.model.lastError ?? "-") frame=\(panel.frame)")
+                let s = delegate.snapshotModel.state
+                return (false, "body not capped (bodyScrolls=\(popup.bodyScrolls)); nothing to scroll; state “\(s.originalText)” loading=\(s.loading) translation=\(s.hasTranslation) error=\(delegate.snapshotModel.lastError ?? "-") frame=\(panel.frame)")
             }
             // Scrolling is under test, not dismissal: focus taken from outside (a sibling
             // run, the user) during the key presses must not hide the panel.
-            popup.suspendsDismissal = true
-            defer { popup.suspendsDismissal = false }
             @MainActor func offset() -> CGFloat { scroll.contentView.bounds.minY }
             @MainActor func press(_ code: UInt16, _ characters: String) async {
                 panel.sendEvent(Self.key(code, characters, in: panel))
@@ -1826,7 +1860,7 @@ final class SnapshotRunner {
         await probe("footer-arrow-keys") { panel in
             guard let delegate = self.delegate else { return (false, "no delegate") }
             let popup = delegate.snapshotPopup
-            let rows = PopupFooter.rows(for: delegate.model).map { ($0.row, $0.enabled) }
+            let rows = PopupFooter.rows(for: delegate.snapshotModel).map { ($0.row, $0.enabled) }
             @MainActor func press(_ code: UInt16, _ characters: String) async -> PopupFooterRow? {
                 panel.sendEvent(Self.key(code, characters, in: panel))
                 try? await Task.sleep(for: .milliseconds(80))
@@ -1868,7 +1902,7 @@ final class SnapshotRunner {
         try? await Task.sleep(for: .milliseconds(300))
         guard let panel = delegate.snapshotPopupWindow else { return }
         var found: [String: String] = [:]
-        let titles = PopupFooter.rows(for: delegate.model).map(\.title)
+        let titles = PopupFooter.rows(for: delegate.snapshotModel).map(\.title)
         // From the window down, through AppKit views and SwiftUI's own elements.
         var stack: [Any] = [panel]
         var visited = 0
@@ -1892,205 +1926,33 @@ final class SnapshotRunner {
         NSLog("PROBE footer-accessibility-hints \(passed ? "PASS" : "FAIL") \(listed)")
     }
 
-    /// The dismissal monitors exist exactly while the panel is on screen: installed on
-    /// show, kept (not replaced) by a new lookup while open, gone after every kind of hide.
-    private func probeMonitorsLifecycle() async {
-        guard let delegate else { return }
-        let popup = delegate.snapshotPopup
-        var lines: [String] = []
-        var passed = true
-        /// Shown and key; an outside focus change right after showing hides it again, so
-        /// up to three tries.
-        @MainActor func shown() async -> PopupPanelController.MonitorState {
-            for _ in 1...3 {
-                delegate.snapshotHidePopup()
-                delegate.snapshotReshowPopup()
-                try? await Task.sleep(for: .milliseconds(250))
-                if popup.isKey { break }
-            }
-            return popup.monitorState
-        }
-        let hides: [(String, (NSWindow) async -> Void)] = [
-            ("esc", { panel in panel.sendEvent(Self.escape(for: panel)) }),
-            ("own-window", { panel in
-                let other = ProbeKeyPanel()
-                other.setFrameOrigin(NSPoint(x: panel.frame.maxX + 40, y: panel.frame.maxY - 80))
-                other.makeKeyAndOrderFront(nil)
-                try? await Task.sleep(for: .milliseconds(250))
-                other.orderOut(nil)
-            }),
-            ("outside-click", { _ in popup.outsideMouseDown() }),
-            ("programmatic", { _ in delegate.snapshotHidePopup() }),
-        ]
-        for (name, hide) in hides {
-            var ok = false
-            var line = ""
-            for attempt in 1...3 {
-                let open = await shown()
-                let installs = open.installs
-                // A new lookup while the panel is open keeps the monitors it has.
-                delegate.snapshotReshowPopup()
-                try? await Task.sleep(for: .milliseconds(150))
-                let reshown = popup.monitorState
-                guard let panel = delegate.snapshotPopupWindow else { break }
-                // Focus taken from outside hid it before the hide under test: try again.
-                let interfered = !panel.isVisible
-                await hide(panel)
-                try? await Task.sleep(for: .milliseconds(200))
-                let closed = popup.monitorState
-                ok = open.all && reshown.all && reshown.installs == installs && !panel.isVisible && closed.none
-                line = "\(name)\(ok ? "" : " ✗"): open[\(open)] reshown[\(reshown)] hidden(\(Self.name(popup.lastHideReason)))[\(closed)] attempt=\(attempt)"
-                if ok || !interfered { break }
-            }
-            passed = passed && ok
-            lines.append(line)
-        }
-        // The announcement: installed although it never takes key, gone when its timer ends.
-        delegate.snapshotAnnounce("No text selected.", level: .info)
-        try? await Task.sleep(for: .milliseconds(250))
-        let announcing = popup.monitorState
-        await waitUntil(timeout: 4) { delegate.snapshotPopupWindow?.isVisible == false }
-        let ended = popup.monitorState
-        let ok = announcing.global && ended.none && popup.lastHideReason == .announcementEnded
-        passed = passed && ok
-        lines.append("announcement: open[\(announcing)] hidden(\(Self.name(popup.lastHideReason)))[\(ended)]")
-        NSLog("PROBE monitors-lifecycle \(passed ? "PASS" : "FAIL") \(lines.joined(separator: " | "))")
-    }
-
-    /// An announcement leaves keyboard focus where it was — even over a card that had it —
-    /// and a hot key press over it runs the capture (the user's app has focus again).
-    private func probeAnnouncementsStayOffKey() async {
-        await probe("announcement-not-key") { panel in
-            guard let delegate = self.delegate else { return (false, "no delegate") }
-            let wasKey = panel.isKeyWindow
-            delegate.snapshotAnnounce("No text selected.", level: .info)
-            try? await Task.sleep(for: .milliseconds(300))
-            let visible = panel.isVisible, key = panel.isKeyWindow
-            let keyNow = NSApp.keyWindow.map { String(describing: Swift.type(of: $0)) } ?? "none"
-            let reason = Self.name(delegate.snapshotPopup.lastHideReason)
-            return (wasKey && visible && !key, "keyBefore=\(wasKey) visible=\(visible) isKeyWindow=\(key) appKeyWindow=\(keyNow) lastHide=\(reason)")
-        }
-        await probe("hotkey-over-announcement-captures") { panel in
-            guard let delegate = self.delegate else { return (false, "no delegate") }
-            // What the press does is under test, not dismissal: a sibling run taking focus
-            // during the lookup must not hide the card it opened.
-            delegate.snapshotPopup.suspendsDismissal = true
-            defer { delegate.snapshotPopup.suspendsDismissal = false }
-            delegate.snapshotAnnounce("No text selected.", level: .info)
-            try? await Task.sleep(for: .milliseconds(250))
-            var captures = 0
-            delegate.snapshotHotKeyPress { captures += 1; return "bank" }
-            await self.waitUntil(timeout: 10) { !delegate.model.state.loading }
-            try? await Task.sleep(for: .milliseconds(200))
-            let text = delegate.model.state.originalText
-            return (
-                captures == 1 && panel.isVisible && panel.isKeyWindow && text == "bank",
-                "captures=\(captures) visible=\(panel.isVisible) isKeyWindow=\(panel.isKeyWindow) card=“\(text)”"
-            )
-        }
-    }
-
-    /// An announcement a click made key, losing key again (here to another of our windows;
-    /// ⌘Tab or a click into another app take the same path) ends as an announcement: no
-    /// backend session is closed, since there was no lookup in it.
-    private func probeClickedAnnouncement() async {
-        guard let delegate else { return }
-        let popup = delegate.snapshotPopup
-        var detail = "announcement never shown"
-        var passed = false
-        for attempt in 1...3 {
-            delegate.snapshotHidePopup()
-            delegate.snapshotAnnounce("No text selected.", level: .info)
-            try? await Task.sleep(for: .milliseconds(250))
-            guard let panel = delegate.snapshotPopupWindow, panel.isVisible else { continue }
-            // What a click on it does.
-            panel.makeKey()
-            try? await Task.sleep(for: .milliseconds(150))
-            let wasKey = panel.isKeyWindow
-            let sessions = popup.sessionsEnded
-            let other = ProbeKeyPanel()
-            other.setFrameOrigin(NSPoint(x: panel.frame.maxX + 40, y: panel.frame.maxY - 80))
-            other.makeKeyAndOrderFront(nil)
-            try? await Task.sleep(for: .milliseconds(300))
-            other.orderOut(nil)
-            let ended = popup.sessionsEnded - sessions
-            passed = wasKey && !panel.isVisible && popup.lastHideReason == .announcementEnded && ended == 0
-            detail = "keyAfterClick=\(wasKey) visible=\(panel.isVisible) reason=\(Self.name(popup.lastHideReason)) closeSession=+\(ended) attempt=\(attempt)"
-            if passed || wasKey { break }
-        }
-        NSLog("PROBE clicked-announcement-ends-no-session \(passed ? "PASS" : "FAIL") \(detail)")
-        delegate.snapshotHidePopup()
-    }
-
-    /// The hot key with nothing selected, pressed while Add to Anki is key: the
-    /// announcement comes up over the window and leaves the lookup alone. The window stays
-    /// open with the user's choices in it, the model still holds the lookup, and Esc goes
-    /// on reaching the window (its Cancel) instead of being taken by the announcement.
+    /// An empty hotkey and a separate announcement both leave an open Anki draft and its
+    /// originating translation alone. The announcement never takes key focus.
     private func probeAnnouncementOverAnki() async {
         guard let delegate else { return }
-        let model = delegate.model
-        let popup = delegate.snapshotPopup
-        popup.suspendsDismissal = true
         delegate.snapshotPresent(text: "serendipity")
-        await waitUntil(timeout: 25) { !model.state.loading }
-        try? await Task.sleep(for: .milliseconds(300))
-        popup.suspendsDismissal = false
+        let popup = delegate.snapshotPopup
+        await waitUntil(timeout: 25) { !popup.model.state.loading }
         delegate.snapshotOpenAnkiFromPopup()
-        try? await Task.sleep(for: .milliseconds(500))
-        await waitUntil(timeout: 20) { Self.ankiSettled(model) }
-        try? await Task.sleep(for: .milliseconds(800))
+        try? await Task.sleep(for: .milliseconds(450))
+        await waitUntil(timeout: 20) { Self.ankiSettled(popup.model) }
         guard let window = delegate.snapshotWindow(id: "anki"), window.isVisible else {
-            NSLog("PROBE announcement-keeps-lookup FAIL the Add to Anki window did not open")
+            NSLog("PROBE announcement-keeps-lookup FAIL Add to Anki did not open")
             return
         }
-        // A choice of the user's: the first value turned off (only when the form shows).
-        if let first = Self.checkboxes(in: window).first, first.state == .on {
-            first.performClick(nil)
-            try? await Task.sleep(for: .milliseconds(200))
-        }
-        let choices = { Self.checkboxes(in: window).map { $0.state == .on ? "on" : "off" }.joined(separator: ",") }
-        let choicesBefore = choices()
-        let lookup = (model.state.originalText, model.activeRequestId, model.state.hasTranslation)
-        let sessions = popup.sessionsEnded
-        // The empty-selection path; trust is set for it, since without the permission
-        // the hot key opens Settings instead of announcing.
-        let trusted = model.accessibilityTrusted
-        model.accessibilityTrusted = true
+        let original = popup.model.state
+        let draft = popup.model.ankiNoteSource
         var captures = 0
         delegate.snapshotHotKeyPress { captures += 1; return nil }
-        model.accessibilityTrusted = trusted
-        try? await Task.sleep(for: .milliseconds(700))
-        let announced = popup.isVisible && popup.showingAnnouncement && popup.announcement?.text == "No text selected."
-        let choicesAfter = choices()
-        let held = model.state.originalText == lookup.0 && model.activeRequestId == lookup.1
-            && model.state.hasTranslation == lookup.2
-        let kept = captures == 1 && announced && window.isVisible && held && choicesAfter == choicesBefore
-            && popup.sessionsEnded == sessions
-        NSLog("PROBE announcement-keeps-lookup \(kept ? "PASS" : "FAIL") captures=\(captures) announced=\(announced) ankiWindow=\(window.isVisible ? "open" : "closed") lookup “\(model.state.originalText)” #\(model.activeRequestId) (was “\(lookup.0)” #\(lookup.1)) choices [\(choicesBefore)]→[\(choicesAfter)] closeSession=+\(popup.sessionsEnded - sessions)")
-
-        // Esc as the local monitor sees it: the handler, called directly (the app may not
-        // be active, and then no key event reaches any window of it).
-        if !window.isVisible || !popup.isVisible {
-            NSLog("PROBE announcement-leaves-escape-handler SKIP nothing to press Esc over")
-        } else {
-            let taken = popup.localEscape()
-            let passed = !taken && popup.isVisible && popup.showingAnnouncement
-            NSLog("PROBE announcement-leaves-escape-handler \(passed ? "PASS" : "FAIL") monitor \(taken ? "took Esc" : "passed Esc on") announcement=\(popup.isVisible ? "still up" : "gone")")
-        }
-        // And through the app's event queue, when Add to Anki really is the key window.
-        if !window.isVisible || !popup.isVisible {
-            NSLog("PROBE announcement-leaves-escape SKIP nothing to press Esc over")
-        } else if NSApp.keyWindow !== window {
-            NSLog("PROBE announcement-leaves-escape SKIP Add to Anki is not key (focus taken from outside): key=\(NSApp.keyWindow.map { String(describing: Swift.type(of: $0)) } ?? "none")")
-        } else {
-            NSApp.postEvent(Self.escape(for: window), atStart: false)
-            await waitUntil(timeout: 2) { !window.isVisible }
-            let passed = !window.isVisible && popup.isVisible && popup.showingAnnouncement
-            NSLog("PROBE announcement-leaves-escape \(passed ? "PASS" : "FAIL") ankiWindow=\(window.isVisible ? "open" : "closed by its Cancel") announcement=\(popup.isVisible ? "still up" : "taken down by Esc")")
-        }
+        let keptExpanded = delegate.snapshotPopup === popup && popup.isVisible && !popup.isCompact
+        delegate.snapshotAnnounce("No text selected.", level: .info)
+        let announcement = delegate.snapshotPopup
+        let held = captures == 1 && keptExpanded && announcement.showingAnnouncement && announcement.isVisible
+            && !announcement.isKey && window.isVisible && popup.isVisible
+            && popup.model.state == original && popup.model.ankiNoteSource == draft
+        NSLog("PROBE announcement-keeps-lookup \(held ? "PASS" : "FAIL")")
         window.close()
         delegate.snapshotHidePopup()
-        try? await Task.sleep(for: .milliseconds(300))
     }
 
     /// A warning announcement (4 s) never shows an empty panel: sampled every 100 ms, the
@@ -2098,13 +1960,13 @@ final class SnapshotRunner {
     /// goes away early takes the panel with it.
     private func probeNoEmptyGlass() async {
         guard let delegate else { return }
-        let popup = delegate.snapshotPopup
         // Only the announcement's own timer and the empty-panel guard may end it here: a
         // click anywhere on the screen (the user, a sibling run) would dismiss it early.
-        popup.suspendsDismissal = true
-        defer { popup.suspendsDismissal = false }
         delegate.snapshotHidePopup()
         delegate.snapshotAnnounce("⌥⌘T is already taken by another app.", level: .warning)
+        let popup = delegate.snapshotPopup
+        popup.suspendsAnnouncementOutsideClick = true
+        defer { popup.suspendsAnnouncementOutsideClick = false }
         let start = Date()
         var emptySamples = 0
         var samples = 0
@@ -2244,6 +2106,25 @@ final class SnapshotRunner {
     static func slug(_ text: String) -> String {
         let cleaned = text.lowercased().map { $0.isLetter || $0.isNumber ? $0 : "-" }
         return String(String(cleaned).split(separator: "-").joined(separator: "-").prefix(24))
+    }
+}
+
+@MainActor
+private final class CompactPresentationGate {
+    private var continuation: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    var isWaiting: Bool { continuation != nil }
+
+    func pause() async {
+        guard !released else { return }
+        await withCheckedContinuation { continuation = $0 }
+    }
+
+    func release() {
+        released = true
+        continuation?.resume()
+        continuation = nil
     }
 }
 

@@ -157,9 +157,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let client: IPCClient
     private let hotKeys = HotKeyManager()
     private var announceDismissal: Task<Void, Never>?
-    private var lastTranslationEntryID: Int?
-    private var compactReopen: Task<Void, Never>?
-    private lazy var popup = PopupPanelController(model: model)
+    private lazy var announcementPanel = PopupPanelController(model: TranslationModel(app: model))
+    // The ID also records the order in which the windows opened.
+    private var nextTranslationID = 0
+    private var translationPanels: [Int: PopupPanelController] = [:]
+    private var translationOrder: [Int] = []
+    private var lastSuccessfulTranslation: (windowID: Int, entryID: Int)?
+    private var pendingCompactLookup: TranslationModel?
     private var windows: [String: NSWindow] = [:]
     /// Dialogs that follow their content's size (see `present(id:…)`).
     private var contentSizeObservers: [String: NSKeyValueObservation] = [:]
@@ -255,6 +259,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        cancelCompactReopen()
+        for panel in translationPanels.values { panel.model.close() }
         BackendBootstrap.shared.stop()
         hotKeys.unregister()
         model.stop()
@@ -291,58 +297,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The hot key's work, with the capture passed in so the snapshot probes can press
     /// the key without reading (or copying from) the user's real selection.
     ///
-    /// Capture first so a new selection takes precedence over expanding or reopening.
+    /// Capture before a new panel takes focus from the source window.
     private func translateSelection(capture: () -> String?, refreshTrust: Bool = true, at pointer: CGPoint? = nil) {
-        if let text = capture(), !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let text = capture()
+        if refreshTrust { model.refreshAccessibilityTrust() }
+        if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             present(text: text, at: pointer)
             return
         }
-        if refreshTrust { model.refreshAccessibilityTrust() }
-        if popup.isVisible, !popup.showingAnnouncement {
-            popup.expandCompact()
-        } else if windows["anki"]?.isVisible != true, let entryID = rememberLastTranslation() {
-            reopenCompact(entryID, at: pointer ?? NSEvent.mouseLocation)
+        let visible = translationOrder.reversed().compactMap { id in
+            translationPanels[id].flatMap { $0.isVisible ? $0 : nil }
+        }
+        if !visible.isEmpty {
+            let compact = visible.first { $0.isKey && $0.isCompact } ?? visible.first(where: \.isCompact)
+            compact?.expandCompact()
+            return
+        }
+        if let lastSuccessfulTranslation {
+            reopenCompact(entryID: lastSuccessfulTranslation.entryID, at: pointer ?? NSEvent.mouseLocation)
+        } else if model.accessibilityTrusted || NSApp.keyWindow?.isKeyWindow == true {
+            announce("No text selected.", level: .info, at: pointer)
         } else {
-            if model.accessibilityTrusted {
-                announce("No text selected.", level: .info, at: pointer)
-            } else {
-                SelectionCapture.requestTrust()
-                // The Setup checklist on General says what is missing and has the button;
-                // a popup banner raised here was never on screen.
-                showSettings(pane: .general)
-            }
+            SelectionCapture.requestTrust()
+            showSettings(pane: .general)
         }
     }
 
-    @discardableResult
-    private func rememberLastTranslation() -> Int? {
-        let state = model.state
-        if !state.loading, PopupContent.hasResult(state), let entryID = state.entryId {
-            lastTranslationEntryID = entryID
-        }
-        return lastTranslationEntryID
-    }
-
-    private func reopenCompact(_ entryID: Int, at pointer: CGPoint) {
-        guard compactReopen == nil else { return }
-        compactReopen = Task {
-            let restored = await model.selectHistory(entryID, restoringCompact: true)
-            guard !Task.isCancelled else { return }
-            compactReopen = nil
-            guard restored else {
-                announce("Couldn’t reopen the last translation.", level: .warning, at: pointer)
-                return
+    private func reopenCompact(entryID: Int, at pointer: CGPoint) {
+        guard pendingCompactLookup == nil else { return }
+        let lookup = TranslationModel(app: model)
+        pendingCompactLookup = lookup
+        Task { [weak self] in
+            guard let self, self.pendingCompactLookup === lookup else { return }
+            do {
+                try await lookup.selectHistory(entryID)
+                if let waitToPresent = self.snapshotAwaitCompactPresentation { await waitToPresent() }
+                guard self.pendingCompactLookup === lookup else { return }
+                self.pendingCompactLookup = nil
+                self.showPopup(lookup, at: pointer, compact: true)
+                self.model.speak(PopupSpeech.summary(for: lookup.state, error: nil))
+            } catch {
+                guard self.pendingCompactLookup === lookup else { return }
+                self.cancelCompactReopen()
+                self.announce("Couldn’t reopen the last translation.", level: .warning, at: pointer)
             }
-            model.lastError = nil
-            model.banner = nil
-            showPopup(width: PopupLayout.width(forQuery: model.state.originalText), at: pointer, compact: true)
-            model.speak(PopupSpeech.summary(for: model.state, error: nil))
         }
     }
 
     private func cancelCompactReopen() {
-        compactReopen?.cancel()
-        compactReopen = nil
+        let lookup = pendingCompactLookup
+        pendingCompactLookup = nil
+        lookup?.close()
     }
 
     /// Show Settings on a launch where setup is not finished.
@@ -387,15 +392,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func announce(_ message: String, level: NotificationLevel, at pointer: CGPoint? = nil) {
         let duration: Duration = level == .info ? .seconds(2.5) : .seconds(4)
         model.speak(message)
-        showPopup(
-            width: PopupLayout.announcementWidth, at: pointer,
-            announcement: AppModel.BannerMessage(text: message, level: level)
+        announcementPanel.show(
+            width: PopupLayout.announcementWidth, at: pointer ?? NSEvent.mouseLocation,
+            announcement: AppModel.BannerMessage(text: message, level: level),
+            openAnki: {}, onDismiss: {}
         )
         announceDismissal?.cancel()
         announceDismissal = Task { [weak self] in
             try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
-            await MainActor.run { self?.popup.hide(reason: .announcementEnded) }
+            self?.announcementPanel.hide(reason: .announcementEnded)
         }
     }
 
@@ -415,34 +421,48 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func present(text: String, at pointer: CGPoint? = nil) {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return }
-        cancelCompactReopen()
-        rememberLastTranslation()
-        announceDismissal?.cancel()
-        // The panel draws its first frame from the state it is shown with, so the query
-        // is in the state before it appears: the headword is there from the first frame,
-        // never the previous lookup. `translate` sets the same state and goes on from it.
-        model.lastError = nil
-        model.banner = nil
-        model.state = ViewState(original: query, originalRaw: text, loading: true)
-        showPopup(width: PopupLayout.width(forQuery: query), at: pointer)
-        Task { await model.translate(text) }
+        let lookup = TranslationModel(app: model, text: text)
+        showPopup(lookup, at: pointer ?? NSEvent.mouseLocation)
+        Task { await lookup.translate(text) }
     }
 
-    private func showPopup(
-        width: CGFloat, at pointer: CGPoint? = nil, announcement: AppModel.BannerMessage? = nil,
-        compact: Bool = false
-    ) {
-        // A lookup replaces an announcement: its timer must not hide the card.
-        if announcement == nil { announceDismissal?.cancel() }
-        popup.show(
-            width: width,
-            at: pointer ?? NSEvent.mouseLocation,
-            announcement: announcement,
-            compact: compact,
-            openAnki: { [weak self] in self?.showAnkiSheet() },
-            openHistory: { [weak self] in self?.showHistory() },
-            onDismiss: { [weak self] in Task { await self?.model.closeSession() } }
+    private func showPopup(_ lookup: TranslationModel, at pointer: CGPoint, compact: Bool = false) {
+        cancelCompactReopen()
+        announceDismissal?.cancel()
+        announcementPanel.hide(reason: .announcementEnded)
+        nextTranslationID += 1
+        let id = nextTranslationID
+        let panel = PopupPanelController(model: lookup)
+        let width = PopupLayout.width(forQuery: lookup.state.originalText)
+        let position = PopupLayout.nextPointer(
+            pointer, width: width,
+            visible: (NSScreen.screens.first { $0.frame.contains(pointer) } ?? NSScreen.main)?.visibleFrame,
+            occupied: translationOrder.reversed().compactMap {
+                guard let panel = translationPanels[$0], panel.isVisible else { return nil }
+                return panel.window?.frame
+            }
         )
+        translationPanels[id] = panel
+        translationOrder.append(id)
+        panel.show(
+            width: width, at: position,
+            compact: compact,
+            openAnki: { [weak self] in self?.showAnkiSheet(for: id) },
+            openHistory: { [weak self] in self?.showHistory() },
+            onDismiss: { [weak self] in self?.closePopup(id) }
+        )
+    }
+
+    private func closePopup(_ id: Int) {
+        guard let panel = translationPanels.removeValue(forKey: id) else { return }
+        translationOrder.removeAll { $0 == id }
+        let state = panel.model.state
+        if id > (lastSuccessfulTranslation?.windowID ?? 0),
+           !state.loading, panel.model.lastError == nil, PopupContent.hasResult(state), let entryID = state.entryId {
+            lastSuccessfulTranslation = (id, entryID)
+        }
+        close(id: ankiWindowID(for: id))
+        panel.model.close()
     }
 
     // MARK: - Windows
@@ -548,48 +568,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     )
 
+    private func ankiWindowID(for id: Int) -> String { "anki-\(id)" }
+
     func showAnkiSheet() {
+        guard let id = translationOrder.last else { return }
+        showAnkiSheet(for: id)
+    }
+
+    private func showAnkiSheet(for id: Int) {
+        guard let lookup = translationPanels[id]?.model else { return }
+        let windowID = ankiWindowID(for: id)
         present(
-            id: "anki",
+            id: windowID,
             title: "Add to Anki",
             size: AnkiUpsertSheet.initialSize,
             chrome: .dialog,
-            // Every open is a new note: fresh choices, a fresh preview.
             onReopen: .rebuildContent,
+            onClose: {
+                lookup.ankiNoteSource = nil
+                lookup.abandonUpsertPreparation()
+            },
             view: AnkiUpsertSheet(
-                model: model,
+                model: lookup,
                 openSettings: { [weak self] in self?.showSettings(pane: .anki) },
-                onFinished: { [weak self] added in
-                    self?.close(id: "anki")
-                    if added { self?.reshowPopupWithOutcome() }
-                }
+                onFinished: { [weak self] _ in self?.close(id: windowID) }
             )
         )
     }
 
-    /// The panel stepped aside for Add to Anki; bring it back where it was, over the card
-    /// that was just added, so the confirmation banner has somewhere to appear.
-    private func reshowPopupWithOutcome() {
-        guard !model.state.originalText.isEmpty else { return }
-        showPopup(width: PopupLayout.width(forQuery: model.state.originalText), at: popup.lastTopLeft)
-    }
-
     func showHistoryEntry(_ entryId: Int) {
         cancelCompactReopen()
-        rememberLastTranslation()
-        announceDismissal?.cancel()
         let text = model.history.first { $0.entryId == entryId }?.text ?? ""
         let pointer = NSEvent.mouseLocation
-        // The entry comes from the local history, so it is quick: show the panel once the
-        // state holds it, not over the previous lookup. When the backend refuses, the
-        // state still holds the previous lookup, so there is nothing to show; the History
-        // window says why.
+        let lookup = TranslationModel(app: model)
         Task {
-            guard await model.selectHistory(entryId) else { return }
-            // As for a new lookup: nothing said about the previous one carries over.
-            model.lastError = nil
-            model.banner = nil
-            showPopup(width: PopupLayout.width(forQuery: text.isEmpty ? model.state.originalText : text), at: pointer)
+            do {
+                try await lookup.selectHistory(entryId)
+                showPopup(lookup, at: pointer)
+            } catch {
+                lookup.close()
+                model.historyOpenFailure = AppModel.HistoryOpenFailure(word: text, message: model.message(for: error))
+            }
         }
     }
 
@@ -602,6 +621,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var searchInToolbar = false
         /// The window takes the content's own size and the user cannot resize it.
         var fitsContent = false
+        var floating = false
 
         /// A resizable document-style window, such as History.
         static func document(autosaveName: String? = nil, searchInToolbar: Bool = false) -> WindowChrome {
@@ -613,15 +633,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         /// A fixed-size dialog sized by its content: Add to Anki.
-        static let dialog = WindowChrome(styleMask: [.titled, .closable], fitsContent: true)
+        static let dialog = WindowChrome(styleMask: [.titled, .closable], fitsContent: true, floating: true)
     }
 
-    /// What reopening a window does to the view inside it. The window itself — frame,
-    /// position, controller — is always kept.
+    /// What closing a window does to its AppKit and SwiftUI state.
     enum ReopenBehaviour {
         /// Same view, same state (selection, search, scroll position).
         case keepContent
-        /// A new view identity, so its state resets and its `.task` runs again.
+        /// Dispose of the draft. A new open builds fresh content and state.
         case rebuildContent
     }
 
@@ -635,13 +654,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         size: CGSize,
         chrome: WindowChrome = .document(),
         onReopen: ReopenBehaviour = .rebuildContent,
+        onClose: (() -> Void)? = nil,
         view: some View
     ) {
         NSApp.activate()
         if let window = windows[id] {
-            if onReopen == .rebuildContent, let host = window.contentViewController as? NSHostingController<AnyView> {
-                host.rootView = AnyView(view.id(UUID()))
-            }
             window.makeKeyAndOrderFront(nil)
             return
         }
@@ -663,6 +680,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.title = title
         window.isReleasedWhenClosed = false
         window.tabbingMode = .disallowed
+        if chrome.floating { window.level = .floating }
         if chrome.searchInToolbar { window.toolbarStyle = .unified }
         if chrome.fitsContent {
             let fitting = controller.view.fittingSize
@@ -676,17 +694,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             window.setContentSize(size)
         }
         if onReopen == .rebuildContent {
-            // A closed window is only ordered out, and a view left in it would go on
-            // reacting to the model: Add to Anki preparing notes nobody sees. Its content
-            // goes with the window; the next open builds it again anyway.
             closeObservers[id] = NotificationCenter.default.addObserver(
                 forName: NSWindow.willCloseNotification, object: window, queue: .main
-            ) { [weak controller] _ in
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        guard let controller, controller.view.window?.isVisible != true else { return }
-                        controller.rootView = AnyView(EmptyView())
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let observer = self.closeObservers.removeValue(forKey: id) {
+                        NotificationCenter.default.removeObserver(observer)
                     }
+                    self.contentSizeObservers[id] = nil
+                    self.windows[id] = nil
+                    onClose?()
                 }
             }
         }
@@ -711,20 +729,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return CGPoint(x: visible.minX + 160, y: visible.maxY - 40)
     }
 
-    func snapshotPresent(text: String) { present(text: text, at: snapshotPointer) }
-    func snapshotHidePopup() { popup.hide() }
-    /// Opens Add to Anki the way the panel's row does: the panel steps aside quietly first,
-    /// keeping the session. Opened straight over a visible panel, the next outside click
-    /// would dismiss that panel, end the session and close the new window with it.
-    func snapshotOpenAnkiFromPopup() {
-        popup.hide(reason: .ownWindowFocused)
-        showAnkiSheet()
+    func snapshotPresent(text: String, keepingOthers: Bool = false) {
+        if !keepingOthers {
+            for id in translationOrder {
+                translationPanels[id]?.hide()
+                closePopup(id)
+            }
+        }
+        present(text: text, at: snapshotPointer)
     }
-    var snapshotPopupWindow: NSWindow? { popup.window }
-    var snapshotPopup: PopupPanelController { popup }
+    func snapshotHidePopup() {
+        announcementPanel.hide()
+        for panel in translationPanels.values { panel.hide() }
+    }
+    func snapshotOpenAnkiFromPopup() { showAnkiSheet() }
+    private var latestPanel: PopupPanelController? {
+        translationOrder.last.flatMap { translationPanels[$0] }
+    }
+    var snapshotModel: TranslationModel { latestPanel?.model ?? announcementPanel.model }
+    var snapshotPopupWindow: NSWindow? { snapshotPopup.window }
+    var snapshotPopup: PopupPanelController {
+        if announcementPanel.isVisible { return announcementPanel }
+        return latestPanel ?? announcementPanel
+    }
     /// Show the panel again over whatever the model holds now, without a new lookup.
     func snapshotReshowPopup() {
-        showPopup(width: PopupLayout.width(forQuery: model.state.originalText), at: snapshotPointer)
+        guard let id = translationOrder.last, let panel = translationPanels[id] else { return }
+        panel.show(
+            width: PopupLayout.width(forQuery: panel.model.state.originalText), at: snapshotPointer,
+            compact: panel.isCompact,
+            openAnki: { [weak self] in self?.showAnkiSheet(for: id) },
+            openHistory: { [weak self] in self?.showHistory() },
+            onDismiss: { [weak self] in self?.closePopup(id) }
+        )
     }
     /// Show an announcement, as the hot key does when nothing is selected.
     func snapshotAnnounce(_ message: String, level: NotificationLevel) {
@@ -735,7 +772,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func snapshotHotKeyPress(capture: () -> String?) {
         translateSelection(capture: capture, refreshTrust: false, at: snapshotPointer)
     }
-    func snapshotWindow(id: String) -> NSWindow? { windows[id] }
+    var snapshotPendingCompactLookup: TranslationModel? { pendingCompactLookup }
+    var snapshotAwaitCompactPresentation: (() async -> Void)?
+    var snapshotVisibleTranslationCount: Int { translationPanels.values.filter(\.isVisible).count }
+    func snapshotWindow(id: String) -> NSWindow? {
+        if id == "anki" {
+            return translationOrder.reversed().lazy.compactMap { self.windows[self.ankiWindowID(for: $0)] }.first
+        }
+        return windows[id]
+    }
     /// The Settings window's controller (made on first use): its window, and pane selection.
     var snapshotSettingsWindow: SettingsWindowController { settingsWindow }
     /// Set by the harness: every registration the app would make (nil: none) goes here

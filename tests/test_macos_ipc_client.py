@@ -32,7 +32,7 @@ import TranslatorCore
 
 @main struct Harness {
     @MainActor static func main() async {
-        let client = IPCClient(socketPath: CommandLine.arguments[1])
+        let client = IPCClient(socketPath: CommandLine.arguments[1], windowSession: CommandLine.arguments.contains("--window"))
         let observed = Observation()
         client.onStateChange = { state in
             if state == .connected { observed.connected = true }
@@ -98,6 +98,8 @@ def frame(value: dict[str, object]) -> bytes:
 async def exercise(
     harness: Path,
     response: Callable[[asyncio.StreamWriter, object], Awaitable[None]],
+    *,
+    window_session: bool = False,
 ) -> tuple[dict[str, object], list[str], float]:
     socket = Path("/tmp/tr-client-" + uuid.uuid4().hex[:12] + ".sock")
     methods: list[str] = []
@@ -112,6 +114,9 @@ async def exercise(
         try:
             raw = await reader.readline()
             request = cast(dict[str, object], json.loads(raw))
+            assert request["params"] == (
+                {"window_session": True} if window_session else {}
+            )
             methods.append(str(request["method"]))
             await response(writer, request["id"])
             while raw := await reader.readline():
@@ -137,6 +142,7 @@ async def exercise(
         process = await asyncio.create_subprocess_exec(
             str(harness),
             str(socket),
+            *(["--window"] if window_session else []),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -161,8 +167,10 @@ async def exercise(
         socket.unlink(missing_ok=True)
 
 
-def test_handshake_preserves_initial_and_partial_events_and_normal_read_timeout(
+@pytest.mark.parametrize("window_session", [False, True])
+def test_handshake_routes_pre_ack_events_and_preserves_partial_events(
     client_harness: Path,
+    window_session: bool,
 ) -> None:
     async def response(writer: asyncio.StreamWriter, ident: object) -> None:
         partial = frame({"event": "fixture.partial", "payload": {}})
@@ -175,7 +183,10 @@ def test_handshake_preserves_initial_and_partial_events_and_normal_read_timeout(
                     "result": {
                         "protocol": 1,
                         "pid": 123,
-                        "capabilities": {"history_persistence": True},
+                        "capabilities": {
+                            "history_persistence": True,
+                            "window_session": True,
+                        },
                     },
                 }
             )
@@ -187,10 +198,15 @@ def test_handshake_preserves_initial_and_partial_events_and_normal_read_timeout(
         writer.write(partial[8:])
         await writer.drain()
 
-    result, methods, elapsed = asyncio.run(exercise(client_harness, response))
+    result, methods, elapsed = asyncio.run(
+        exercise(client_harness, response, window_session=window_session)
+    )
     assert result["connected"] is True and result["ever_connected"] is True
     assert result["request_sent"] is True and methods == ["ping", "settings.get"]
-    assert result["events"] == ["fixture.before", "fixture.after", "fixture.partial"]
+    expected = ["fixture.after", "fixture.partial"]
+    if not window_session:
+        expected.insert(0, "fixture.before")
+    assert result["events"] == expected
     assert elapsed >= 1.2
 
 
