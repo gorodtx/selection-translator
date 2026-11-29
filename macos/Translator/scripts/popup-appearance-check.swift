@@ -10,7 +10,8 @@ struct PopupAppearanceCheck {
     static func main() throws {
         let app = NSApplication.shared
         app.setActivationPolicy(.prohibited)
-        let model = AppModel(client: IPCClient(socketPath: "/nonexistent/popup-appearance-check.sock"))
+        let shared = AppModel(client: IPCClient(socketPath: "/nonexistent/popup-appearance-check.sock"))
+        let model = TranslationModel(app: shared)
         model.state = ViewState(
             original: "Loved", translation: "любимый; любовь; любить",
             canRefreshExamples: true,
@@ -35,7 +36,7 @@ struct PopupAppearanceCheck {
             app.appearance = NSAppearance(named: appearance)
             let root = TranslationPopupView(
                 model: model, chrome: PopupChrome(),
-                onNaturalHeight: { _ in }, onActivate: { _ in }
+                onNaturalHeight: { _ in }, onActivate: { _ in }, onClose: {}
             )
             let host = NSHostingView(rootView: root)
             host.sizingOptions = []
@@ -68,7 +69,7 @@ struct PopupAppearanceCheck {
             window.close()
         }
         check(model.state == initialState, "fixture translation state unchanged")
-        check(model.connection == .idle, "IPC never started")
+        check(shared.connection == .idle, "IPC never started")
         check(PopupFooter.rows(for: model).map(\.row) == [.addToAnki, .copyTranslation, .newExamples],
               "existing footer actions unchanged")
         print("OFFSCREEN ONLY: view hierarchy and geometry; background adaptation/pixels unverified")

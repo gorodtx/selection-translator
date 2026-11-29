@@ -63,6 +63,29 @@ public enum PopupLayout {
         return CGRect(origin: constrained(origin, size: size, to: visible), size: size)
     }
 
+    /// Leave the originating card readable when opening a translation from inside it.
+    /// On a narrow screen, offset the new card so the earlier headers stay reachable.
+    public static func nextPointer(
+        _ pointer: CGPoint, width: CGFloat, visible: CGRect?, occupied: [CGRect]
+    ) -> CGPoint {
+        guard let visible else { return pointer }
+        let size = CGSize(width: width, height: minHeight)
+        let initial = frame(for: size, pointer: pointer, visible: visible)
+        guard let previous = occupied.first(where: { $0.contains(pointer) || $0.intersects(initial) })
+        else { return pointer }
+        for x in [previous.maxX + 12, previous.minX - width - 12] {
+            let candidate = CGRect(x: x, y: initial.minY, width: width, height: minHeight)
+            if visible.contains(candidate), !occupied.contains(where: { $0.intersects(candidate) }) {
+                return CGPoint(x: x, y: initial.maxY)
+            }
+        }
+        let y = previous.maxY - minHeight
+        return CGPoint(
+            x: min(initial.minX + 24, max(visible.minX, visible.maxX - width)),
+            y: y >= visible.minY + minHeight ? y : pointer.y
+        )
+    }
+
     /// A new height with the top edge fixed. When growing would cross the bottom of the
     /// visible frame the panel moves up just enough; it never leaves the screen at the top.
     public static func resized(_ frame: CGRect, toHeight height: CGFloat, visible: CGRect) -> CGRect {
@@ -79,54 +102,13 @@ public enum PopupLayout {
     }
 }
 
-/// Why the translation panel went away, and whether that ends the lookup.
-///
-/// Only the user dismissing the panel ends the backend session. Hiding it because one of
-/// the app's own windows took focus must not: closing the session cancels pending Anki
-/// work and clears the preview the Add to Anki window is still preparing.
+/// Which action ended a panel presentation.
 public enum PopupHideReason: String, Equatable, Sendable {
-    /// Esc, or a click into another app or the desktop.
     case dismissed
-    /// Another window of this app became key (Add to Anki, History, Settings).
-    case ownWindowFocused
-    /// A short announcement ran its course, or was clicked away: there was no lookup to end.
     case announcementEnded
-    /// Replaced or hidden by the app itself (a new lookup, the snapshot harness).
     case programmatic
 
     public var endsSession: Bool { self == .dismissed }
-}
-
-public enum PopupFocusRule {
-    /// What losing key status means, decided once focus has settled.
-    ///
-    /// - Parameters:
-    ///   - panelStillKey: the panel got key back (e.g. a click inside it).
-    ///   - newKeyWindowIsOurs: another window of this app is key now.
-    ///   - dismissalSuspended: a capture run that must not react to focus theft.
-    ///   - showingAnnouncement: the panel holds an announcement, not a lookup. A click
-    ///     makes even an announcement key; losing that again ends no session, since
-    ///     there is no lookup behind it.
-    public static func reasonAfterResigningKey(
-        panelStillKey: Bool,
-        newKeyWindowIsOurs: Bool,
-        dismissalSuspended: Bool,
-        showingAnnouncement: Bool = false
-    ) -> PopupHideReason? {
-        if panelStillKey || dismissalSuspended { return nil }
-        if showingAnnouncement { return .announcementEnded }
-        return newKeyWindowIsOurs ? .ownWindowFocused : .dismissed
-    }
-
-    /// Whether Esc, seen by the app's local key monitor, is the panel's to take.
-    ///
-    /// A lookup takes it whether or not it is key (a panel opened from Services may never
-    /// have become key). An announcement that is not key takes nothing: it stays up over
-    /// the app's own windows, and Esc there belongs to them (Cancel in Add to Anki,
-    /// clearing History's search, closing an alert sheet in Settings).
-    public static func takesEscape(panelIsKey: Bool, showingAnnouncement: Bool) -> Bool {
-        panelIsKey || !showingAnnouncement
-    }
 }
 
 /// What the panel has to show for a state.

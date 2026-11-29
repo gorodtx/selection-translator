@@ -112,6 +112,21 @@ The three-finger "Look Up" gesture cannot be intercepted: it is wired to the sys
 Look Up service and a third-party process can neither take it over nor suppress the system
 popover. The Services entry is the closest equivalent that actually works.
 
+## Окна перевода
+
+Каждое выделение открывает отдельное окно, в том числе при вызове перевода из
+другого окна Translator. Уже открытые окна остаются видимыми при смене фокуса и
+открытии Add to Anki. Закрыть окно можно кнопкой в заголовке, Escape или ⌘W,
+когда это окно принимает клавиатурный ввод.
+
+У окна свой экземпляр `TranslationModel` и отдельное соединение к общему
+сокету. Клиент запрашивает оконную сессию через `ping` с
+`window_session: true`. События и ответы передаются по её соединению,
+а закрытие соединения освобождает состояние перевода и его черновик Anki.
+Настройки, список History и сервисы остаются общими. Add to Anki получает
+значения из окна, в котором его открыли, и использует параметры подготовки
+этого черновика при сохранении.
+
 ## Design notes
 
 Everything is a spring, because everything can be interrupted: a partial result lands while

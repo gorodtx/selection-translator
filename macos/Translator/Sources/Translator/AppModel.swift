@@ -3,8 +3,8 @@ import Observation
 import SwiftUI
 import TranslatorCore
 
-/// Single source of truth for the shell: backend connection, current translation, history,
-/// Anki state, settings. Views observe it; nothing else talks to `IPCClient` directly.
+/// Shared backend connection, history, settings and Anki availability.
+/// Each popup's lookup and draft belong to its TranslationModel.
 @MainActor
 @Observable
 final class AppModel {
@@ -14,18 +14,6 @@ final class AppModel {
     /// Last startup/connection failure for Settings, retained between IPC retries.
     /// A successful connection clears it; a popup banner alone is not visible there.
     var backendFailure: String?
-
-    // Current translation
-    var state = ViewState()
-    var activeRequestId: Int = 0
-    /// The newest request whose `translationState` event has been applied (see `translate`).
-    private var appliedEventRequestId = 0
-    var phase: TranslationPhase = .final
-    /// Why the current lookup failed, said as the body of the panel.
-    var lastError: String?
-    /// How serious `lastError` is: an error, or a warning the backend gave as the reason
-    /// ("Every translation source is switched off." is a setting, not a fault).
-    var lastErrorLevel: NotificationLevel = .error
 
     // Ambient
     var banner: BannerMessage?
@@ -78,17 +66,6 @@ final class AppModel {
     var shortcutRegistered = true
     var appleTranslationReady = false
 
-    // Anki sheet
-    var upsertPreview: UpsertPreview?
-    var isPreparingUpsert = false
-    /// The lookup the Add to Anki window prepared its note from; the Word row shows it.
-    var ankiNoteSource: AnkiNoteSource?
-    /// How many times the backend session has been closed. Closing drops the note Add to
-    /// Anki prepared, so the window watches this.
-    private(set) var closedSessions = 0
-    /// The newest preparation; an older one answering late must not replace its preview.
-    @ObservationIgnored private var upsertPreparation = 0
-
     /// Where a Settings failure is shown.
     enum SettingsProblem: Hashable {
         /// General > Startup.
@@ -112,10 +89,6 @@ final class AppModel {
     /// Saves sent and not answered yet; a load meanwhile would bring back the old values.
     @ObservationIgnored private var settingsSavesInFlight = 0
     private var bannerDismissTask: Task<Void, Never>?
-    /// The last warning the backend sent, so an error phase can say why instead of
-    /// "Translation failed."
-    private var pendingNotice: (text: String, level: NotificationLevel)?
-
     struct BannerMessage: Equatable, Identifiable {
         let id = UUID()
         var text: String
@@ -194,26 +167,8 @@ final class AppModel {
 
     private func handle(_ event: IPCEvent) {
         switch event.name {
-        case IPCEventName.translationState:
-            guard let payload = try? event.decode(TranslationStateEvent.self) else { return }
-            guard payload.requestId >= activeRequestId else { return }  // stale request
-            activeRequestId = payload.requestId
-            appliedEventRequestId = max(appliedEventRequestId, payload.requestId)
-            phase = payload.phase
-            let wasLoading = state.loading
-            withAnimation(Motion.stateChange) { state = payload.state }
-            // The backend names the reason in a notification just before it reports the
-            // error — "Every translation source is switched off." is not a failure to
-            // retry, and calling it one sends the user looking for a fault.
-            if payload.phase == .error {
-                lastError = pendingNotice?.text ?? "Translation failed."
-                lastErrorLevel = pendingNotice?.level ?? .error
-            }
-            pendingNotice = nil
-            lookupSettled(wasLoading: wasLoading)
         case IPCEventName.notification:
             guard let payload = try? event.decode(NotificationEvent.self) else { return }
-            if payload.level != .info { pendingNotice = (payload.message, payload.level) }
             show(banner: payload.message, level: payload.level)
         case IPCEventName.dbProgress:
             guard let payload = try? event.decode(DatabaseProgressEvent.self) else { return }
@@ -221,16 +176,6 @@ final class AppModel {
         case IPCEventName.ankiAvailability:
             guard let payload = try? event.decode(AnkiAvailabilityEvent.self) else { return }
             ankiStatus.available = payload.available
-        case IPCEventName.disconnected:
-            // A lookup still waiting will never finish; saying "No translation" would
-            // blame the word.
-            guard state.loading else { return }
-            state.loading = false
-            if lastError == nil {
-                lastError = ErrorWording.backendStopped
-                lastErrorLevel = .error
-            }
-            lookupSettled(wasLoading: true)
         default:
             break
         }
@@ -273,17 +218,6 @@ final class AppModel {
                 .priority: NSAccessibilityPriorityLevel.high.rawValue,
             ]
         )
-    }
-
-    /// A lookup stopped loading: say what it found, once. A failure whose reason is
-    /// already on screen as a banner was said with the banner.
-    private func lookupSettled(wasLoading: Bool) {
-        guard wasLoading, !state.loading, !state.originalText.isEmpty else { return }
-        // The backend stores the lookup with its result; an open History window shows it
-        // at the top without being closed and opened again.
-        if historyWindowOpen { Task { await reloadOpenHistory() } }
-        if let lastError, banner?.text == lastError { return }
-        speak(PopupSpeech.summary(for: state, error: lastError))
     }
 
     // MARK: - Requests
@@ -412,83 +346,13 @@ final class AppModel {
         }
     }
 
-    func translate(_ text: String) async {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        lastError = nil
-        lastErrorLevel = .error
-        phase = .begin
-        withAnimation(Motion.stateChange) {
-            state = ViewState(original: trimmed, originalRaw: text, loading: true)
-        }
-        refreshAnkiStatusForLookup()
-        do {
-            let response = try await client.send(IPCMethod.translate, params: ["text": text], as: TranslateResponse.self)
-            // Events of this request may have been applied before the reply resumed us
-            // ("begin" is, every time); see `ReplyOrdering`.
-            guard ReplyOrdering.replyApplies(
-                request: response.requestId, active: activeRequestId, lastEvent: appliedEventRequestId
-            ) else {
-                activeRequestId = max(activeRequestId, response.requestId)
-                return
-            }
-            activeRequestId = response.requestId
-            let wasLoading = state.loading
-            withAnimation(Motion.stateChange) { state = response.state }
-            lookupSettled(wasLoading: wasLoading)
-        } catch {
-            // Said once, as the body of the panel; a banner repeating it under the same
-            // words would only say it twice.
-            state.loading = false
-            lastError = message(for: error)
-            lastErrorLevel = .error
-            lookupSettled(wasLoading: true)
-        }
-    }
-
-    func cancel() async {
-        _ = try? await client.send(IPCMethod.cancel)
-    }
-
-    func closeSession() async {
-        // Counted when the close is asked for, not when it is answered. The backend takes
-        // one connection's requests in order, so whatever is prepared after this call
-        // belongs to the next session; a reply that arrives late — the backend busy with a
-        // slow lookup — must not close an Add to Anki window opened for that next one.
-        closedSessions += 1
-        _ = try? await client.send(IPCMethod.close)
-    }
-
-    func refreshExamples() async {
-        guard state.canRefreshExamples, !state.refreshingExamples else { return }
-        state.refreshingExamples = true
-        do {
-            let response = try await client.send(IPCMethod.examplesRefresh, as: ExamplesRefreshResponse.self)
-            withAnimation(Motion.stateChange) { state = response.state }
-            if !response.changed {
-                // "Other" only when there were examples on screen to replace.
-                let found = response.state.examples.isEmpty ? "No examples found." : "No other examples found."
-                show(banner: found, level: .info)
-            }
-        } catch {
-            state.refreshingExamples = false
-            show(banner: message(for: error), level: .error)
-        }
-    }
-
-    func copyAll() async {
-        do {
-            let response = try await client.send(IPCMethod.copyAll, as: CopyAllResponse.self)
-            SelectionCapture.writeToPasteboard(response.text)
-            show(banner: "Copied.", level: .success)
-        } catch {
-            show(banner: message(for: error), level: .error)
-        }
-    }
-
     /// Reloads the rows of an open History window. A list that showed its top edge keeps
     /// showing it: the newest lookup lands there, and SwiftUI would otherwise keep the old
     /// first row in place and leave the new one half under the toolbar.
+    func translationSettled() {
+        if historyWindowOpen { Task { await reloadOpenHistory() } }
+    }
+
     private func reloadOpenHistory() async {
         let atTop = historyListAtTop()
         guard await loadHistory(), atTop else { return }
@@ -515,44 +379,11 @@ final class AppModel {
         historyLoadError = message(for: error)
     }
 
-    /// Makes a history entry the current lookup. False when the backend refused; the
-    /// reason is in `historyOpenFailure` and the state still holds the previous lookup.
-    func selectHistory(_ entryId: Int) async -> Bool {
-        refreshAnkiStatusForLookup()
-        do {
-            let response = try await client.send(
-                IPCMethod.historySelect, params: ["entry_id": entryId], as: TranslateResponse.self
-            )
-            // As for a lookup's reply (see `translate`): never over a newer state.
-            guard ReplyOrdering.replyApplies(
-                request: response.requestId, active: activeRequestId, lastEvent: appliedEventRequestId
-            ) else {
-                activeRequestId = max(activeRequestId, response.requestId)
-                return true
-            }
-            activeRequestId = response.requestId
-            withAnimation(Motion.stateChange) { state = response.state }
-            return true
-        } catch {
-            let word = history.first { $0.entryId == entryId }?.text ?? ""
-            historyOpenFailure = HistoryOpenFailure(word: word, message: message(for: error))
-            return false
-        }
-    }
-
     // MARK: - Anki
 
     func refreshAnkiStatus() async {
         guard let status = try? await client.send(IPCMethod.ankiStatus, as: AnkiStatus.self) else { return }
         ankiStatus = status
-    }
-
-    /// Asked alongside every lookup. Anki is started and quit behind the app's back, and
-    /// the popup's Add to Anki row is enabled from this status: known only from launch,
-    /// Settings and the last add, it went on offering Anki after Anki had quit, or
-    /// refusing it after Anki had started.
-    private func refreshAnkiStatusForLookup() {
-        Task { await refreshAnkiStatus() }
     }
 
     func loadDecks() async {
@@ -626,71 +457,12 @@ final class AppModel {
         if let name = result.deckName { ankiStatus.deckName = name }
     }
 
-    /// Asks the backend to prepare the note for the current lookup. Only the newest call
-    /// counts: a preparation for a lookup that has since been replaced may answer late (or,
-    /// once the backend has dropped it, only by timing out), and it must neither replace
-    /// the newer preview nor raise a banner about a word nobody is adding any more.
-    func prepareUpsert() async {
-        upsertPreparation += 1
-        let preparation = upsertPreparation
-        isPreparingUpsert = true
-        defer { if preparation == upsertPreparation { isPreparingUpsert = false } }
-        // The backend prepares from the settings it holds: a deck or a field name changed
-        // a moment ago must be there, not still waiting out the save's pause.
-        await saveSettingsNow()
-        // The note type's real fields, read with the note: a mapping they do not match is
-        // then said before Add, not by Anki's "cannot create note because it is empty"
-        // after it.
-        async let fields: Void = loadModelFields()
-        let result: Result<UpsertPreviewResponse, Error>
-        do {
-            result = .success(try await client.send(IPCMethod.ankiPrepareUpsert, as: UpsertPreviewResponse.self))
-        } catch {
-            result = .failure(error)
-        }
-        await fields
-        guard preparation == upsertPreparation else { return }
-        switch result {
-        case let .success(response):
-            upsertPreview = response.preview
-        case let .failure(error):
-            upsertPreview = nil
-            show(banner: message(for: error), level: .error)
-        }
-    }
-
-    /// Forgets any preparation still in flight, so its answer is ignored.
-    func abandonUpsertPreparation() {
-        upsertPreparation += 1
-        isPreparingUpsert = false
-        upsertPreview = nil
-    }
-
-    func applyUpsert(_ decision: UpsertDecision) async -> Bool {
-        do {
-            let payload = try decision.jsonObject()
-            let outcome = try await client.send(
-                IPCMethod.ankiApplyUpsert, params: ["decision": payload], as: UpsertOutcome.self
-            )
-            if outcome.isSuccess {
-                show(banner: outcome.message, level: .success)
-            } else {
-                show(banner: await explain(ankiFailure: outcome.message), level: .warning)
-            }
-            await refreshAnkiStatus()
-            return outcome.isSuccess
-        } catch {
-            show(banner: message(for: error), level: .error)
-            return false
-        }
-    }
-
     /// Anki's own words plus what they mean here.
     ///
     /// A mistyped field name makes Anki answer "cannot create note because it is empty",
     /// which sends the user looking at the card — the note is not empty, the name is
     /// wrong. The app knows both halves and can say so, so it does.
-    private func explain(ankiFailure message: String) async -> String {
+    func explain(ankiFailure message: String) async -> String {
         // The field list may never have been read: nobody has to open the mapping
         // section for this to be the cause.
         if ankiModelFields.isEmpty, ankiModelFieldsError == nil { await loadModelFields() }

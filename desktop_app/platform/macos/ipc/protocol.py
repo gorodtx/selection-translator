@@ -82,6 +82,7 @@ class ErrorCode(StrEnum):
     NOT_READY = "not_ready"
     NO_ACTIVE_ENTRY = "no_active_entry"
     ANKI = "anki_error"
+    TIMEOUT = "timeout"
     INTERNAL = "internal"
 
 

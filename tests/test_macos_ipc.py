@@ -285,7 +285,7 @@ def test_session_translate_emits_begin_partial_final_and_records_history() -> No
     assert final_state["can_refresh_examples"] is True
     assert final_state["entry_id"] == 1
     assert [item.text for item in session.history()] == ["look up"]
-    assert services.cancelled == 1
+    assert services.cancelled == 0
 
 
 def test_session_reuses_current_result_for_same_text() -> None:
