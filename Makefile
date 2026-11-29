@@ -1,5 +1,5 @@
 .PHONY: bootstrap fmt fmt-check lint lint-check types test verify check clean \
-        macos-app macos-backend macos-swift macos-dmg
+        macos-app macos-backend macos-swift macos-dmg macos-dev-install macos-dev-rollback
 
 # The branch baseline. `fmt-check` only looks at files changed since then:
 # ~20 files inherited from the GNOME branch are not ruff-formatted, and
@@ -60,6 +60,12 @@ macos-backend:
 
 macos-dmg: macos-app
 	scripts/package_macos_dmg.sh dist/Translator.app out
+
+macos-dev-install:
+	uv run --frozen python -m scripts.macos_dev_install install
+
+macos-dev-rollback:
+	uv run --frozen python -m scripts.macos_dev_install rollback
 
 clean:
 	rm -rf .mypy_cache .pytest_cache .ruff_cache .problems .pyright.json dist out
