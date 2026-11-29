@@ -1343,28 +1343,67 @@ final class SnapshotRunner {
         let keepsLevel = window.level == .floating && !window.hidesOnDeactivate
         NSLog("PROBE anki-window-chrome \(hasNoTrafficLights && isFixed && keepsLevel ? "PASS" : "FAIL") trafficLightsHidden=\(hasNoTrafficLights) cannotMinimize=\(isFixed) floating=\(keepsLevel)")
 
+        await probeAnkiOutsideClick(window)
+        await probeAnkiBrowserFocus(window)
+        NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func probeAnkiOutsideClick(_ window: NSWindow) async {
         let normal = NSWindow(
             contentRect: window.frame.offsetBy(dx: 50, dy: -50),
             styleMask: [.titled, .closable], backing: .buffered, defer: false
         )
         normal.isReleasedWhenClosed = false
+        normal.title = "Outside-click probe"
+        let target = ProbeOutsideClickView()
+        normal.contentView = target
         defer { normal.close() }
-        if await makeKey(normal) {
-            Self.click(at: NSPoint(x: normal.frame.width - 15, y: 15), in: normal)
-            try? await Task.sleep(for: .milliseconds(200))
+
+        func clickedOutside() -> Bool {
+            guard let location = target.mouseDownLocation else { return false }
+            return !window.frame.contains(location)
+        }
+        func windowOrder() -> (anki: Int?, normal: Int?) {
             let visible = (CGWindowListCopyWindowInfo(.optionOnScreenOnly, kCGNullWindowID) as? [[String: Any]]) ?? []
             let ordered = visible.compactMap { $0[kCGWindowNumber as String] as? Int }
-            let ankiIndex = ordered.firstIndex(of: window.windowNumber)
-            let normalIndex = ordered.firstIndex(of: normal.windowNumber)
-            let staysAbove = if let ankiIndex, let normalIndex { ankiIndex < normalIndex } else { false }
-            let staysOpen = window.isVisible && normal.isKeyWindow && !window.isKeyWindow
-            NSLog("PROBE anki-outside-click \(staysOpen && staysAbove ? "PASS" : "FAIL") openAfterFocusChange=\(staysOpen) aboveNormalWindow=\(staysAbove)")
-        } else {
-            NSLog("PROBE anki-outside-click SKIP the test window did not become key")
+            return (ordered.firstIndex(of: window.windowNumber), ordered.firstIndex(of: normal.windowNumber))
         }
-        await probeAnkiBrowserFocus(window)
-        NSApp.activate()
-        window.makeKeyAndOrderFront(nil)
+
+        let fixtureReady = await makeKey(normal)
+        if fixtureReady && !clickedOutside() {
+            let point = target.convert(NSPoint(x: target.bounds.maxX - 15, y: 15), to: nil)
+            Self.click(at: point, in: normal)
+        }
+        if fixtureReady || clickedOutside() {
+            NSLog("[snapshot] anki outside-click dispatched clickedOutside=\(clickedOutside())")
+            let observeUntil = ProcessInfo.processInfo.systemUptime + 0.25
+            await waitUntil(timeout: 2) {
+                let order = windowOrder()
+                return !window.isVisible || (clickedOutside() && order.anki != nil && order.normal != nil
+                    && ProcessInfo.processInfo.systemUptime >= observeUntil)
+            }
+        }
+
+        // The receiving view proves the click landed outside Anki. Key focus can then
+        // change independently of whether the floating window survived the click.
+        let clickReceived = clickedOutside()
+        let ankiVisible = window.isVisible
+        let order = windowOrder()
+        let staysAbove = if let anki = order.anki, let normal = order.normal { anki < normal } else { false }
+        let verdict = if !ankiVisible || (clickReceived && !staysAbove) || (fixtureReady && !clickReceived) {
+            "FAIL"
+        } else if clickReceived {
+            "PASS"
+        } else {
+            "SKIP"
+        }
+        NSLog(
+            "PROBE anki-outside-click \(verdict) fixtureReady=\(fixtureReady) clickedOutside=\(clickReceived)"
+                + " ankiVisible=\(ankiVisible) ankiOnScreen=\(order.anki != nil) normalOnScreen=\(order.normal != nil)"
+                + " aboveNormalWindow=\(staysAbove) normalKey=\(normal.isKeyWindow) ankiKey=\(window.isKeyWindow)"
+                + " appActive=\(NSApp.isActive)"
+        )
     }
 
     private func probeAnkiBrowserFocus(_ window: NSWindow) async {
@@ -2223,6 +2262,16 @@ private final class CompactPresentationGate {
         released = true
         continuation?.resume()
         continuation = nil
+    }
+}
+
+private final class ProbeOutsideClickView: NSView {
+    private(set) var mouseDownLocation: NSPoint?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        mouseDownLocation = window?.convertPoint(toScreen: event.locationInWindow)
     }
 }
 
