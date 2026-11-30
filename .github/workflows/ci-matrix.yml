@@ -82,7 +82,8 @@ jobs:
 
       - name: Run Windows contract tests
         shell: pwsh
-        run: pytest -q tests/test_platform_factory.py tests/test_runtime_namespace.py tests/test_platform_paths.py tests/test_windows_ipc.py tests/test_windows_ipc_service.py tests/test_windows_gate_evidence.py tests/test_windows_vm_preflight.py
+        # QEMU host preflight is Linux-only; Windows application contracts remain here.
+        run: pytest -q tests/test_platform_factory.py tests/test_runtime_namespace.py tests/test_platform_paths.py tests/test_windows_ipc.py tests/test_windows_ipc_service.py tests/test_windows_gate_evidence.py
 
   package-linux:
     needs: [core-tests]

@@ -70,6 +70,19 @@ def test_shared_matrix_does_not_use_secrets_in_step_conditions() -> None:
     assert all("secrets." not in condition for condition in conditions)
 
 
+def test_windows_matrix_keeps_app_tests_but_excludes_linux_host_preflight() -> None:
+    workflow = REPO_ROOT / ".github/workflows/ci-matrix.yml"
+    jobs = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)[
+        "jobs"
+    ]
+    commands = "\n".join(
+        str(step.get("run", "")) for step in jobs["windows-core-tests"].get("steps", [])
+    )
+    assert "tests/test_windows_ipc.py" in commands
+    assert "tests/test_platform_paths.py" in commands
+    assert "tests/test_windows_vm_preflight.py" not in commands
+
+
 def test_workflow_declares_the_expected_job_graph() -> None:
     jobs = _jobs()
 
