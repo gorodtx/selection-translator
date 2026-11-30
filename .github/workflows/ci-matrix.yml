@@ -269,6 +269,9 @@ jobs:
   sign-windows:
     needs: [windows-package-smoke]
     runs-on: windows-latest
+    env:
+      WINDOWS_CODESIGN_CERT_BASE64: ${{ secrets.WINDOWS_CODESIGN_CERT_BASE64 }}
+      WINDOWS_CODESIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_CERT_PASSWORD }}
     steps:
       - name: Download Windows package
         uses: actions/download-artifact@v4
@@ -277,13 +280,13 @@ jobs:
           path: dist
 
       - name: Native sign step (enabled only with secrets)
-        if: ${{ secrets.WINDOWS_CODESIGN_CERT_BASE64 != '' && secrets.WINDOWS_CODESIGN_CERT_PASSWORD != '' }}
+        if: ${{ env.WINDOWS_CODESIGN_CERT_BASE64 != '' && env.WINDOWS_CODESIGN_CERT_PASSWORD != '' }}
         shell: pwsh
         run: |
           Write-Host "Signing placeholder: integrate signtool with cert secrets."
 
       - name: Skip sign step
-        if: ${{ !(secrets.WINDOWS_CODESIGN_CERT_BASE64 != '' && secrets.WINDOWS_CODESIGN_CERT_PASSWORD != '') }}
+        if: ${{ !(env.WINDOWS_CODESIGN_CERT_BASE64 != '' && env.WINDOWS_CODESIGN_CERT_PASSWORD != '') }}
         shell: pwsh
         run: |
           Write-Host "Skipping Windows signing: no code-sign secrets configured."
@@ -291,6 +294,10 @@ jobs:
   notarize-macos:
     needs: [package-macos]
     runs-on: macos-latest
+    env:
+      APPLE_ID: ${{ secrets.APPLE_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
     steps:
       - name: Download macOS package
         uses: actions/download-artifact@v4
@@ -299,11 +306,11 @@ jobs:
           path: dist
 
       - name: Native notarize step (enabled only with secrets)
-        if: ${{ secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
+        if: ${{ env.APPLE_ID != '' && env.APPLE_TEAM_ID != '' && env.APPLE_APP_PASSWORD != '' }}
         run: |
           echo "Notarize placeholder: integrate notarytool once .app bundle packaging is added."
 
       - name: Skip notarize step
-        if: ${{ !(secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '') }}
+        if: ${{ !(env.APPLE_ID != '' && env.APPLE_TEAM_ID != '' && env.APPLE_APP_PASSWORD != '') }}
         run: |
           echo "Skipping macOS notarization: no Apple notarization secrets configured."

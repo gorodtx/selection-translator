@@ -59,6 +59,17 @@ def test_shared_matrix_accepts_each_platform_release_tag() -> None:
     assert "^(macos|linux|windows)-v" in workflow.read_text(encoding="utf-8")
 
 
+def test_shared_matrix_does_not_use_secrets_in_step_conditions() -> None:
+    workflow = REPO_ROOT / ".github/workflows/ci-matrix.yml"
+    jobs = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)[
+        "jobs"
+    ]
+    conditions = [
+        step.get("if", "") for job in jobs.values() for step in job.get("steps", [])
+    ]
+    assert all("secrets." not in condition for condition in conditions)
+
+
 def test_workflow_declares_the_expected_job_graph() -> None:
     jobs = _jobs()
 
