@@ -162,6 +162,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var nextTranslationID = 0
     private var translationPanels: [Int: PopupPanelController] = [:]
     private var translationOrder: [Int] = []
+    private var translationMouseMonitors: [Any] = []
     private var lastSuccessfulTranslation: (windowID: Int, entryID: Int)?
     private var pendingCompactLookup: TranslationModel?
     private var windows: [String: NSWindow] = [:]
@@ -259,6 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        stopMonitoringTranslationClicks()
         cancelCompactReopen()
         for panel in translationPanels.values { panel.model.close() }
         BackendBootstrap.shared.stop()
@@ -451,6 +453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openHistory: { [weak self] in self?.showHistory() },
             onDismiss: { [weak self] in self?.closePopup(id) }
         )
+        startMonitoringTranslationClicks()
     }
 
     private func closePopup(_ id: Int) {
@@ -463,6 +466,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         close(id: ankiWindowID(for: id))
         panel.model.close()
+        if translationPanels.isEmpty { stopMonitoringTranslationClicks() }
+    }
+
+    private func startMonitoringTranslationClicks() {
+        guard translationMouseMonitors.isEmpty else { return }
+        let mouseDown: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        if let monitor = NSEvent.addLocalMonitorForEvents(matching: mouseDown, handler: { [weak self] event in
+            MainActor.assumeIsolated { self?.dismissStandaloneTranslation(clickedWindow: event.window) }
+            return event
+        }) {
+            translationMouseMonitors.append(monitor)
+        }
+        if let monitor = NSEvent.addGlobalMonitorForEvents(matching: mouseDown, handler: { [weak self] _ in
+            MainActor.assumeIsolated { self?.dismissStandaloneTranslation(clickedWindow: nil) }
+        }) {
+            translationMouseMonitors.append(monitor)
+        }
+    }
+
+    private func stopMonitoringTranslationClicks() {
+        for monitor in translationMouseMonitors { NSEvent.removeMonitor(monitor) }
+        translationMouseMonitors.removeAll()
+    }
+
+    private func dismissStandaloneTranslation(clickedWindow: NSWindow?) {
+        // Dismissing an origin would also close its Anki draft. Keep that origin and
+        // all windows in an open translation chain available until explicitly closed.
+        guard translationPanels.count == 1,
+              let (id, panel) = translationPanels.first,
+              panel.isVisible, !panel.isCompact,
+              let window = panel.window, clickedWindow !== window,
+              windows[ankiWindowID(for: id)] == nil
+        else { return }
+        panel.dismiss()
     }
 
     // MARK: - Windows
