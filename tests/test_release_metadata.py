@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+import pytest
 
 SCRIPT = Path("dev/scripts/release_metadata.py")
 
@@ -231,9 +232,87 @@ def test_legacy_macos_files_cannot_advertise_an_installation(
     }
 
 
-def test_macos_prerelease_uses_the_app_version_in_the_dmg_name() -> None:
+@pytest.mark.parametrize(
+    "tag", ["9.9.9", "v9.9.9", "v9.9.9-rc.1", "macos-v9.9.9", "macos-v9.9.9-rc.1"]
+)
+def test_macos_dmg_name_uses_only_the_app_version(tag: str) -> None:
     from dev.scripts.release_metadata import macos_code_asset_files
 
-    assert macos_code_asset_files("v9.9.9-rc.1") == (
-        "Translator-9.9.9-macos-arm64.dmg",
+    assert macos_code_asset_files(tag) == ("Translator-9.9.9-macos-arm64.dmg",)
+
+
+@pytest.mark.parametrize("tag", ["macos-v9.9.9", "macos-v9.9.9-rc.1"])
+def test_macos_release_manifest_uses_its_own_tag_and_assets(
+    tmp_path: Path, tag: str
+) -> None:
+    from dev.scripts.release_metadata import sha256_file
+
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    dmg = assets / "Translator-9.9.9-macos-arm64.dmg"
+    dmg.write_bytes(b"macOS release")
+    checksum_name = f"{dmg.name}.sha256"
+    (assets / checksum_name).write_text(f"{sha256_file(dmg)}  {dmg.name}\n")
+    (assets / "translator-app.tar.gz").write_bytes(b"unrelated Linux asset")
+    db_lock = tmp_path / "db-lock.json"
+    db_lock.write_text('{"tag": "db-test"}')
+    out_file = tmp_path / "release-manifest.json"
+
+    subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "build-release-manifest",
+            "--repo",
+            "example/repo",
+            "--release-tag",
+            tag,
+            "--assets-dir",
+            str(assets),
+            "--db-lock",
+            str(db_lock),
+            "--out-file",
+            str(out_file),
+        ],
+        check=True,
     )
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["release"] == {"repo": "example/repo", "tag": tag}
+    assert payload["platforms"] == ["macos"]
+    assert payload["db_bundle"] == {"tag": "db-test"}
+    assert payload["code_manifest_asset"] == checksum_name
+    assert payload["code_assets"] == {
+        dmg.name: {
+            "name": dmg.name,
+            "sha256": sha256_file(dmg),
+            "download_url": f"https://github.com/example/repo/releases/download/{tag}/{dmg.name}",
+        }
+    }
+
+
+def test_macos_release_manifest_requires_the_matching_dmg(tmp_path: Path) -> None:
+    from dev.scripts.release_metadata import build_release_manifest
+
+    (tmp_path / "Translator-9.9.8-macos-arm64.dmg").write_bytes(b"older image")
+    with pytest.raises(FileNotFoundError, match=r"Translator-9\.9\.9-macos-arm64\.dmg"):
+        build_release_manifest(
+            repo="example/repo",
+            release_tag="macos-v9.9.9",
+            assets_dir=tmp_path,
+            db_bundle={"tag": "db-test"},
+        )
+
+
+def test_macos_release_manifest_refuses_a_stale_checksum(tmp_path: Path) -> None:
+    from dev.scripts.release_metadata import build_release_manifest
+
+    name = "Translator-9.9.9-macos-arm64.dmg"
+    (tmp_path / name).write_bytes(b"signed image")
+    (tmp_path / f"{name}.sha256").write_text(f"{'0' * 64}  {name}\n")
+    with pytest.raises(ValueError, match="macOS DMG checksum differs"):
+        build_release_manifest(
+            repo="example/repo",
+            release_tag="macos-v9.9.9",
+            assets_dir=tmp_path,
+            db_bundle={"tag": "db-test"},
+        )

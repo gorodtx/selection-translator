@@ -3,7 +3,7 @@ name: macos
 on:
   push:
     branches: [main]
-    tags: ["v*"]
+    tags: ["macos-v*"]
   pull_request:
   workflow_dispatch:
 
@@ -221,10 +221,9 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF_TYPE}" == tag ]]; then
-            version="${GITHUB_REF_NAME#v}"
-            [[ "${version}" =~ ^([0-9]+\.[0-9]+\.[0-9]+)(-rc\.[0-9]+)?$ ]] || { echo 'invalid release version'; exit 1; }
             # RC tags are explicit ad-hoc prereleases. The native version is numeric.
-            export TRANSLATOR_APP_VERSION="${BASH_REMATCH[1]}"
+            version="$(uv run --frozen python -m dev.scripts.release_metadata macos-version "${GITHUB_REF_NAME}")"
+            export TRANSLATOR_APP_VERSION="${version}"
           fi
           scripts/build_macos_app.sh --out dist
 
@@ -282,12 +281,16 @@ jobs:
         run: |
           set -euo pipefail
           uv run --frozen python - <<'PY'
+          import os
           from pathlib import Path
           import plistlib
-          from dev.scripts.release_metadata import macos_code_asset_files, sha256_file
+          from dev.scripts.release_metadata import macos_code_asset_files, macos_release_version, sha256_file
 
           info = plistlib.loads(Path("dist/Translator.app/Contents/Info.plist").read_bytes())
-          expected = macos_code_asset_files(f"v{info['CFBundleShortVersionString']}")
+          version = info["CFBundleShortVersionString"]
+          tag = os.environ["GITHUB_REF_NAME"] if os.environ["GITHUB_REF_TYPE"] == "tag" else f"macos-v{version}"
+          assert macos_release_version(tag) == version, "bundle version does not match the macOS release tag"
+          expected = macos_code_asset_files(tag)
           output = Path("out")
           allowed = {"Translator-macos.zip"}
           for name in expected:
@@ -313,7 +316,7 @@ jobs:
     name: notarize
     needs: [bundle]
     # Stable tags still require Developer ID and notarization. RCs are ad-hoc.
-    if: startsWith(github.ref, 'refs/tags/') && !contains(github.ref_name, '-rc.')
+    if: startsWith(github.ref, 'refs/tags/macos-v') && !contains(github.ref_name, '-rc.')
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4

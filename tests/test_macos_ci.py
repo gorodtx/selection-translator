@@ -39,6 +39,14 @@ def _commands(job: str) -> str:
     return " ".join(str(step.get("run", "")) for step in _steps(job))
 
 
+def test_pushes_on_main_and_only_macos_tags_trigger_the_workflow() -> None:
+    triggers = yaml.load(WORKFLOW.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)[
+        "on"
+    ]
+    assert triggers["push"] == {"branches": ["main"], "tags": ["macos-v*"]}
+    assert set(triggers) == {"push", "pull_request", "workflow_dispatch"}
+
+
 def test_workflow_declares_the_expected_job_graph() -> None:
     jobs = _jobs()
 
@@ -151,9 +159,77 @@ def test_bundle_smoke_checks_both_actual_launchers_without_checkout_imports() ->
     assert 'wait "${backend_pid}" 2>/dev/null || true' not in commands
 
 
-@pytest.mark.parametrize("failure", ["", "checksum", "obsolete_installer"])
+@pytest.mark.parametrize(
+    ("ref_type", "ref_name", "version"),
+    [
+        ("branch", "main", "builder default"),
+        ("tag", "macos-v9.9.9", "9.9.9"),
+        ("tag", "macos-v9.9.9-rc.2", "9.9.9"),
+        ("tag", "v9.9.9", None),
+        ("tag", "windows-v9.9.9", None),
+        ("tag", "macos-v09.9.9", None),
+        ("tag", "macos-v9.9.9-rc.02", None),
+        ("tag", "macos-v9.9.9-beta.1", None),
+    ],
+)
+def test_bundle_build_uses_a_numeric_version_only_for_valid_macos_tags(
+    tmp_path: Path, ref_type: str, ref_name: str, version: str | None
+) -> None:
+    step = next(
+        item for item in _steps("bundle") if item.get("name") == "Build Translator.app"
+    )
+    tools = tmp_path / "bin"
+    tools.mkdir()
+    uv = tools / "uv"
+    uv.write_text(
+        '#!/bin/bash\nset -eu\n[[ "$1 $2 $3" == "run --frozen python" ]]\n'
+        'shift 3\nexec "$TEST_PYTHON" "$@"\n'
+    )
+    uv.chmod(0o755)
+    builder = tmp_path / "scripts/build_macos_app.sh"
+    builder.parent.mkdir()
+    builder.write_text(
+        '#!/bin/bash\nprintf "%s\\n" "${TRANSLATOR_APP_VERSION:-builder default}" > built-version\n'
+    )
+    builder.chmod(0o755)
+    result = subprocess.run(
+        ["bash", "-c", str(step["run"])],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{tools}{os.pathsep}{os.defpath}",
+            "TEST_PYTHON": sys.executable,
+            "PYTHONPATH": str(REPO_ROOT),
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "GITHUB_REF_TYPE": ref_type,
+            "GITHUB_REF_NAME": ref_name,
+        },
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    output = tmp_path / "built-version"
+    if version is None:
+        assert result.returncode == 1
+        assert "macOS release tag must be" in result.stderr
+        assert not output.exists()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert output.read_text().strip() == version
+
+
+@pytest.mark.parametrize(
+    ("ref_type", "ref_name", "failure"),
+    [
+        ("branch", "main", ""),
+        ("tag", "macos-v9.9.9", ""),
+        ("tag", "macos-v9.9.9-rc.2", ""),
+        ("tag", "macos-v9.9.8", "bundle version does not match"),
+        ("tag", "macos-v9.9.9", "checksum"),
+        ("tag", "macos-v9.9.9", "obsolete_installer"),
+    ],
+)
 def test_dmg_release_contract_checks_bytes_and_rejects_extra_installer(
-    tmp_path: Path, failure: str
+    tmp_path: Path, ref_type: str, ref_name: str, failure: str
 ) -> None:
     from dev.scripts.release_metadata import sha256_file
 
@@ -185,18 +261,24 @@ def test_dmg_release_contract_checks_bytes_and_rejects_extra_installer(
             "PATH": os.defpath,
             "PYTHONPATH": str(REPO_ROOT),
             "PYTHONDONTWRITEBYTECODE": "1",
+            "GITHUB_REF_TYPE": ref_type,
+            "GITHUB_REF_NAME": ref_name,
         },
         capture_output=True,
         text=True,
         check=False,
     )
     assert (result.returncode == 0) == (failure == ""), result.stderr
+    if failure == "bundle version does not match":
+        assert failure in result.stderr
 
 
 def test_notarize_job_is_tag_gated_and_secret_gated() -> None:
     job = _jobs()["notarize"]
 
-    assert "startsWith(github.ref, 'refs/tags/')" in str(job["if"])
+    assert job["if"] == (
+        "startsWith(github.ref, 'refs/tags/macos-v') && !contains(github.ref_name, '-rc.')"
+    )
     guarded = [
         step
         for step in _steps("notarize")

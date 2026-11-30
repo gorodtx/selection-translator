@@ -129,7 +129,18 @@ SHA256 DMG проверяет bytes конкретного artifact. Повто�
 
 ## CI и публичная подпись
 
-Workflow содержит gates, Linux parity, Swift helper/shell, bundle и tag-only notarization. Bundle job создаёт DMG с app version, legacy ZIP и checksums. Tag version берётся из `vX.Y.Z`; полная Git history сохраняет build count.
+Общий код платформ находится в `main`. Workflow macOS запускается при push в `main`, при pull request, вручную и при push тега `macos-v*`. Новые релизные теги macOS имеют вид `macos-vX.Y.Z` или `macos-vX.Y.Z-rc.N`. Префиксы `linux-v` и `windows-v` зарезервированы для будущих независимых релизов этих платформ. Ранее опубликованные теги `v*` и ссылки на их файлы остаются действующими.
+
+Из тега `macos-v0.4.0-rc.1` workflow берёт `0.4.0` для `CFBundleShortVersionString` и имени `Translator-0.4.0-macos-arm64.dmg`. Ссылка на скачивание и поле `release.tag` в метаданных используют полный `macos-v0.4.0-rc.1`. Имя файла с контрольной суммой — `Translator-0.4.0-macos-arm64.dmg.sha256`. Полная история Git сохраняет номер сборки. RC использует ad-hoc подпись, стабильный тег `macos-vX.Y.Z` запускает обязательную подпись Developer ID и нотарификацию.
+
+Создать `release-manifest.json` из готовых файлов macOS можно локально. Для стабильного релиза укажите каталог с подписанным DMG и конечной суммой после stapling. Для будущей публикации используйте ссылку на конкретный тег и `--latest=false`, поскольку существующий GNOME-установщик без явного тега берёт файлы из `releases/latest/download`.
+
+```bash
+uv run --frozen python -m dev.scripts.release_metadata build-release-manifest \
+  --repo owner/repo --release-tag macos-v0.4.0-rc.1 \
+  --assets-dir out --db-lock scripts/db-bundle.lock.json \
+  --out-file out/release-manifest.json
+```
 
 Один `scripts/sign_macos_app.sh` обслуживает локальный builder и CI: все Mach-O, включая `TranslatorBackend`, подписываются до outer app. Developer ID включает hardened runtime и timestamp. Ошибка nested signing останавливает pipeline; `codesign --verify --deep --strict` проверяет результат.
 

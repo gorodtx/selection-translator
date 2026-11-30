@@ -23,9 +23,24 @@ CODE_ASSET_FILES = (
     "translator-extension.zip",
 )
 
+MACOS_TAG_PREFIX = "macos-v"
+SEMVER_NUMBER = r"(?:0|[1-9][0-9]*)"
+MACOS_RELEASE_TAG = re.compile(
+    rf"{MACOS_TAG_PREFIX}({SEMVER_NUMBER}\.{SEMVER_NUMBER}\.{SEMVER_NUMBER})(?:-rc\.{SEMVER_NUMBER})?"
+)
+
+
+def macos_release_version(release_tag: str) -> str:
+    match = MACOS_RELEASE_TAG.fullmatch(release_tag)
+    if match is None:
+        raise ValueError("macOS release tag must be macos-vX.Y.Z or macos-vX.Y.Z-rc.N")
+    return match[1]
+
 
 def macos_code_asset_files(release_tag: str) -> tuple[str]:
-    """Name the Finder installation artifact; macOS builds remain optional."""
+    """Name the Finder artifact for new tags and existing legacy releases."""
+    if release_tag.startswith(MACOS_TAG_PREFIX):
+        return (f"Translator-{macos_release_version(release_tag)}-macos-arm64.dmg",)
     match = re.fullmatch(r"v?([0-9]+\.[0-9]+\.[0-9]+)(?:-rc\.[0-9]+)?", release_tag)
     if match is None:
         raise ValueError("Invalid release tag for the macOS DMG")
@@ -140,16 +155,29 @@ def build_release_manifest(
     repo: str,
     release_tag: str,
     assets_dir: Path,
-    install_script: Path,
     db_bundle: Mapping[str, Any],
+    install_script: Path | None = None,
 ) -> dict[str, Any]:
-    code_assets = {name: assets_dir / name for name in CODE_ASSET_FILES}
+    macos_assets = macos_code_asset_files(release_tag)
+    macos_only = release_tag.startswith(MACOS_TAG_PREFIX)
+    if macos_only:
+        code_assets = {name: assets_dir / name for name in macos_assets}
+        platforms = ["macos"]
+        code_manifest_asset = f"{macos_assets[0]}.sha256"
+    else:
+        code_assets = {name: assets_dir / name for name in CODE_ASSET_FILES}
+        if install_script is None or not install_script.is_file():
+            raise FileNotFoundError(f"missing install script: {install_script}")
+        code_assets["install.sh"] = install_script
+        platforms = ["linux-gnome"]
+        code_manifest_asset = "release-assets.sha256"
+        if all((assets_dir / name).is_file() for name in macos_assets):
+            code_assets.update({name: assets_dir / name for name in macos_assets})
+            platforms.append("macos")
+
     missing = [name for name, path in code_assets.items() if not path.is_file()]
     if missing:
         raise FileNotFoundError(f"missing code assets: {', '.join(missing)}")
-    if not install_script.is_file():
-        raise FileNotFoundError(f"missing install script: {install_script}")
-
     code_entries = {
         name: {
             "name": name,
@@ -157,19 +185,17 @@ def build_release_manifest(
         }
         for name, path in code_assets.items()
     }
-    code_entries["install.sh"] = {
-        "name": "install.sh",
-        "sha256": sha256_file(install_script),
-    }
-    macos_assets = macos_code_asset_files(release_tag)
-    for name in macos_assets:
-        path = assets_dir / name
-        if path.is_file():
-            code_entries[name] = {"name": name, "sha256": sha256_file(path)}
-
-    platforms = ["linux-gnome"]
-    if all((assets_dir / name).is_file() for name in macos_assets):
-        platforms.append("macos")
+    if macos_only:
+        for name in macos_assets:
+            entry = code_entries[name]
+            checksum = (assets_dir / code_manifest_asset).read_text(encoding="utf-8")
+            if checksum != f"{entry['sha256']}  {name}\n":
+                raise ValueError(
+                    f"macOS DMG checksum differs from {code_manifest_asset}"
+                )
+            entry["download_url"] = (
+                f"https://github.com/{repo}/releases/download/{release_tag}/{name}"
+            )
 
     return {
         "format_version": 1,
@@ -177,7 +203,7 @@ def build_release_manifest(
             "repo": repo,
             "tag": release_tag,
         },
-        "code_manifest_asset": "release-assets.sha256",
+        "code_manifest_asset": code_manifest_asset,
         "code_assets": code_entries,
         "platforms": platforms,
         "db_bundle": dict(db_bundle),
@@ -232,10 +258,21 @@ def cmd_build_release_manifest(args: argparse.Namespace) -> int:
         repo=args.repo,
         release_tag=args.release_tag,
         assets_dir=Path(args.assets_dir).resolve(),
-        install_script=Path(args.install_script).resolve(),
+        install_script=Path(args.install_script).resolve()
+        if args.install_script
+        else None,
         db_bundle=db_bundle,
     )
     write_json(Path(args.out_file).resolve(), payload)
+    return 0
+
+
+def cmd_macos_version(args: argparse.Namespace) -> int:
+    try:
+        print(macos_release_version(args.tag))
+    except ValueError as error:
+        print(error, file=sys.stderr)
+        return 1
     return 0
 
 
@@ -275,10 +312,16 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     release_manifest.add_argument("--repo", default="gorodtx/selection_translator_anki")
     release_manifest.add_argument("--release-tag", required=True)
     release_manifest.add_argument("--assets-dir", required=True)
-    release_manifest.add_argument("--install-script", required=True)
+    release_manifest.add_argument(
+        "--install-script", help="required for legacy releases"
+    )
     release_manifest.add_argument("--db-lock", required=True)
     release_manifest.add_argument("--out-file", required=True)
     release_manifest.set_defaults(func=cmd_build_release_manifest)
+
+    macos_version = sub.add_parser("macos-version")
+    macos_version.add_argument("tag")
+    macos_version.set_defaults(func=cmd_macos_version)
 
     verify_release = sub.add_parser("verify-db-release")
     verify_release.add_argument("--db-lock", required=True)
