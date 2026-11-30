@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   gate:
-    name: lint, types, tests
+    name: macOS gate, native tests and bundle
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -62,52 +62,6 @@ jobs:
 
       - name: pytest
         run: uv run --frozen --group web python -m pytest -q
-
-  linux-parity:
-    name: linux engine parity
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          enable-cache: true
-
-      - name: Sync dependencies
-        run: uv sync --frozen --dev
-
-      - name: Tests must pass without any Apple engine
-        run: uv run --frozen --group web python -m pytest -q
-
-      - name: Types must check on Linux too
-        run: uv run --frozen --group web python -m mypy
-
-      - name: The GNOME paths must not have moved
-        run: |
-          set -euo pipefail
-          uv run --frozen python - <<'PY'
-          import os
-          from pathlib import Path
-
-          os.environ["XDG_CONFIG_HOME"] = "/tmp/cfg"
-          os.environ["XDG_DATA_HOME"] = "/tmp/data"
-          from desktop_app.platform import paths
-
-          assert paths.config_dir() == Path("/tmp/cfg/translator"), paths.config_dir()
-          assert paths.data_dir() == Path("/tmp/data/translator"), paths.data_dir()
-          assert not paths.is_macos()
-          from translate_logic.infrastructure.providers import apple
-
-          assert not apple.is_available(), "apple engines must stay off on Linux"
-          print("linux paths and engine gating OK")
-          PY
-
-  sidecar:
-    name: swift sidecar
-    needs: [gate]
-    runs-on: macos-26
-    steps:
       - uses: actions/checkout@v4
 
       - name: Install uv
@@ -157,12 +111,6 @@ jobs:
           name: apple-lang-helper
           path: macos/AppleLangHelper/.build/release/apple-lang-helper
           if-no-files-found: error
-
-  shell:
-    name: swiftui shell
-    needs: [sidecar]
-    runs-on: macos-26
-    steps:
       - uses: actions/checkout@v4
 
       - name: Install uv
@@ -198,12 +146,6 @@ jobs:
           assert not missing, f"swift shell is missing: {missing}"
           print(f"protocol parity OK: {len(methods)} methods, {len(events)} events")
           PY
-
-  bundle:
-    name: app bundle
-    needs: [gate, sidecar, shell, linux-parity]
-    runs-on: macos-26
-    steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -314,9 +256,49 @@ jobs:
             out/Translator-*-macos-arm64.dmg.sha256
           if-no-files-found: error
 
+  linux-parity:
+    name: linux engine parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync dependencies
+        run: uv sync --frozen --dev
+
+      - name: Tests must pass without any Apple engine
+        run: uv run --frozen --group web python -m pytest -q
+
+      - name: Types must check on Linux too
+        run: uv run --frozen --group web python -m mypy
+
+      - name: The GNOME paths must not have moved
+        run: |
+          set -euo pipefail
+          uv run --frozen python - <<'PY'
+          import os
+          from pathlib import Path
+
+          os.environ["XDG_CONFIG_HOME"] = "/tmp/cfg"
+          os.environ["XDG_DATA_HOME"] = "/tmp/data"
+          from desktop_app.platform import paths
+
+          assert paths.config_dir() == Path("/tmp/cfg/translator"), paths.config_dir()
+          assert paths.data_dir() == Path("/tmp/data/translator"), paths.data_dir()
+          assert not paths.is_macos()
+          from translate_logic.infrastructure.providers import apple
+
+          assert not apple.is_available(), "apple engines must stay off on Linux"
+          print("linux paths and engine gating OK")
+          PY
+
   notarize:
     name: notarize
-    needs: [bundle]
+    needs: [gate]
     # Stable tags still require Developer ID and notarization. RCs are ad-hoc.
     if: startsWith(github.ref, 'refs/tags/macos-v') && !contains(github.ref_name, '-rc.')
     runs-on: macos-26

@@ -88,34 +88,26 @@ def test_windows_matrix_keeps_app_tests_but_excludes_linux_host_preflight() -> N
 def test_workflow_declares_the_expected_job_graph() -> None:
     jobs = _jobs()
 
-    assert set(jobs) == {
-        "gate",
-        "linux-parity",
-        "sidecar",
-        "shell",
-        "bundle",
-        "notarize",
-    }
-    assert jobs["sidecar"]["needs"] == ["gate"]
-    assert jobs["shell"]["needs"] == ["sidecar"]
-    assert jobs["bundle"]["needs"] == ["gate", "sidecar", "shell", "linux-parity"]
-    assert jobs["notarize"]["needs"] == ["bundle"]
+    assert set(jobs) == {"gate", "linux-parity", "notarize"}
+    assert jobs["notarize"]["needs"] == ["gate"]
     assert jobs["linux-parity"]["runs-on"] == "ubuntu-latest"
-    assert all(
-        str(job["runs-on"]).startswith("macos-")
-        for name, job in jobs.items()
-        if name != "linux-parity"
-    )
-    # Python's real IPC regression also builds the Swift package (tools 6.2).
-    # All native build jobs need the macOS 26 SDK/toolchain.
     assert jobs["gate"]["runs-on"] == "macos-26"
-    assert jobs["sidecar"]["runs-on"] == "macos-26"
-    assert jobs["shell"]["runs-on"] == "macos-26"
-    assert jobs["bundle"]["runs-on"] == "macos-26"
+    assert jobs["notarize"]["runs-on"] == "macos-26"
+
+    names = [str(step.get("name", "")) for step in _steps("gate")]
+    expected_order = [
+        "ruff check",
+        "Run AppleLangHelperCore tests",
+        "Run TranslatorCore tests",
+        "Build Translator.app",
+        "Package bundle",
+    ]
+    positions = [names.index(name) for name in expected_order]
+    assert positions == sorted(positions)
 
 
 def test_sidecar_job_runs_its_swift_tests() -> None:
-    commands = _commands("sidecar")
+    commands = _commands("gate")
 
     assert "swift build -c release" in commands
     assert "scripts/swift-test.sh" in commands
@@ -123,7 +115,7 @@ def test_sidecar_job_runs_its_swift_tests() -> None:
 
 
 def test_shell_job_builds_tests_and_checks_protocol_parity() -> None:
-    commands = _commands("shell")
+    commands = _commands("gate")
 
     assert "swift build -c release" in commands
     assert "scripts/swift-test.sh" in commands
@@ -131,7 +123,7 @@ def test_shell_job_builds_tests_and_checks_protocol_parity() -> None:
 
 
 def test_bundle_verifies_a_real_shell_binary_not_the_placeholder() -> None:
-    commands = _commands("bundle")
+    commands = _commands("gate")
 
     assert 'test -x "${app}/Contents/MacOS/Translator"' in commands
     assert "Mach-O" in commands
@@ -181,7 +173,7 @@ def test_gate_runs_lint_types_and_tests() -> None:
 
 
 def test_bundle_job_refuses_to_ship_offline_databases() -> None:
-    commands = _commands("bundle")
+    commands = _commands("gate")
 
     assert "scripts/build_macos_app.sh" in commands
     assert "offline databases leaked into the bundle" in commands
@@ -189,7 +181,7 @@ def test_bundle_job_refuses_to_ship_offline_databases() -> None:
 
 
 def test_bundle_smoke_checks_both_actual_launchers_without_checkout_imports() -> None:
-    commands = _commands("bundle")
+    commands = _commands("gate")
     assert "scripts/check_macos_bundle_runtime.py" in commands
     assert (
         '--app dist/Translator.app --report "${RUNNER_TEMP}/bundle-runtime.json"'
@@ -216,7 +208,7 @@ def test_bundle_build_uses_a_numeric_version_only_for_valid_macos_tags(
     tmp_path: Path, ref_type: str, ref_name: str, version: str | None
 ) -> None:
     step = next(
-        item for item in _steps("bundle") if item.get("name") == "Build Translator.app"
+        item for item in _steps("gate") if item.get("name") == "Build Translator.app"
     )
     tools = tmp_path / "bin"
     tools.mkdir()
@@ -275,7 +267,7 @@ def test_dmg_release_contract_checks_bytes_and_rejects_extra_installer(
 
     step = next(
         item
-        for item in _steps("bundle")
+        for item in _steps("gate")
         if item.get("name") == "Verify DMG release contract"
     )
     script = str(step["run"]).split("<<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
@@ -400,9 +392,9 @@ def test_bundle_job_reruns_the_toolchain_against_the_built_app() -> None:
     `test_built_bundle_seal_is_intact` skips there. Only the bundle job can
     prove that running the toolchain leaves the signed app untouched.
     """
-    commands = _commands("bundle")
+    commands = _commands("gate")
 
-    names = [str(step.get("name", "")) for step in _steps("bundle")]
+    names = [str(step.get("name", "")) for step in _steps("gate")]
     assert "The toolchain must not write into a signed bundle" in names
     assert "codesign --verify --deep --strict dist/Translator.app" in commands
     assert "bytecode was written into the bundle after signing" in commands
