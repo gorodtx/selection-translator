@@ -40,7 +40,7 @@ try {
   });
   const linux = await page.getByRole('link', { name: 'GNOME / Arch Linux', exact: true }).first().getAttribute('href');
   const facts = { base, browser: browser.version(), normalMotion: true, staticText: JSON.stringify(before) === JSON.stringify(after), linux, details, errors };
-  if (!facts.staticText || details.pixels > 900000 || !details.fontLoaded || !linux.includes('/tree/gnome') || errors.length) throw new Error(JSON.stringify(facts));
+  if (!facts.staticText || details.pixels > 900000 || !details.fontLoaded || !linux.includes('/blob/main/docs/development.md') || errors.length) throw new Error(JSON.stringify(facts));
   await page.screenshot({ path: `../docs/demo/evidence/scene-${local ? 'subpath' : 'public'}.png`, fullPage: true });
   await writeFile(`../docs/demo/evidence/scene-${local ? 'subpath' : 'public'}.json`, JSON.stringify(facts, null, 2));
   console.log(JSON.stringify(facts));

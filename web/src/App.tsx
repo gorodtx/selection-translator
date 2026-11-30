@@ -87,7 +87,7 @@ export default function App() {
         <section className="download-section" aria-label="Скачать приложение"><Button asChild variant="outline"><a href={download}><ArrowDown aria-hidden="true" data-icon="inline-start" />{platform === 'linux' ? 'GNOME / Arch Linux' : platform === 'mac' ? 'Скачать для Mac' : 'Версия для Mac'}</a></Button><p>{platform === 'linux' ? 'GNOME · Arch Linux' : 'Apple Silicon · macOS 26+'}</p><div className="other-platforms"><a href={macDownload}>macOS</a><span aria-hidden="true">·</span><a href={linuxDownload}>GNOME / Arch Linux</a></div></section>
         <FAQs />
       </main>
-      <footer><a href={`${repository}/issues`}>Обратная связь ↗</a><a href={`${repository}/blob/mac/LICENSE`}>MIT</a><span>Translator · 2026</span></footer>
+      <footer><a href={`${repository}/issues`}>Обратная связь ↗</a><a href={`${repository}/blob/main/LICENSE`}>MIT</a><span>Translator · 2026</span></footer>
     </Cloudscape>
   </>;
 }

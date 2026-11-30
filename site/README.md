@@ -24,7 +24,7 @@ Favicon [SVG](assets/favicon.svg) использует Tiny geometry; [ICO](asse
 
 Публикуемая директория — `site/`, entry `index.html`; relative asset links поддерживают root/subpath hosting. Выбор host/DNS/deploy и Git delivery принадлежит Root. Из этого процесса ни deployment, ни публичный URL не создавались. На hosting нужны корректные MIME (`.js`, `.mp4`, `.webm`, `.vtt`), byte-range для video, HTTPS и cache policy после actual asset. Желательный CSP: default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'. Проверить отдельно после публикации; static preview не доказывает headers/CDN/ranges.
 
-Для Mac доступен предварительный выпуск v0.3.1-rc.2 (сборка 332, Apple Silicon, macOS 26+, DMG 27,40 МБ). При смене опубликованного пакета одновременно обновите три ссылки, текст под основной кнопкой и значения `data-release` / `data-channel` на `main`. GitHub `/releases/latest` пропускает предварительные выпуски. Для Linux сохранена ссылка GNOME / Arch. [Выпуск](https://github.com/gorodtx/selection-translator/releases/tag/v0.3.1-rc.2) · [Инструкция установки](https://github.com/gorodtx/selection_translator_anki/blob/mac/docs/macos.md).
+Для Mac доступен предварительный выпуск v0.3.1-rc.2 (сборка 332, Apple Silicon, macOS 26+, DMG 27,40 МБ). При смене опубликованного пакета одновременно обновите три ссылки, текст под основной кнопкой и значения `data-release` / `data-channel` на `main`. GitHub `/releases/latest` пропускает предварительные выпуски. Для Linux сохранена ссылка GNOME / Arch. [Выпуск](https://github.com/gorodtx/selection-translator/releases/tag/v0.3.1-rc.2) · [Инструкция установки](https://github.com/gorodtx/selection_translator_anki/blob/main/docs/macos.md).
 
 ## Анонимный подсчёт просмотров и скачиваний
 

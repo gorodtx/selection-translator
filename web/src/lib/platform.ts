@@ -7,4 +7,4 @@ export function detectPlatform(agent: string, platform: string, touchPoints = 0)
 }
 export const repository = 'https://github.com/gorodtx/selection-translator';
 export const macDownload = `${repository}/releases/download/v0.3.1-rc.2/Translator-0.3.1-macos-arm64.dmg`;
-export const linuxDownload = `${repository}/tree/gnome#русский`;
+export const linuxDownload = `${repository}/blob/main/docs/development.md`;
