@@ -28,6 +28,7 @@ from scripts.check_macos_bundle_runtime import check, object_map, request
 ROOT = Path(__file__).resolve().parents[1]
 BUNDLE_NAME = "Translator.app"
 BUNDLE_ID = "com.translator.desktop"
+ACCESSIBILITY_REQUESTED = "accessibilityPermissionRequested"
 APPLICATIONS = Path("/Applications")
 CODESIGN = "/usr/bin/codesign"
 RENAME_SWAP = 0x00000002  # Darwin renamex_np: atomically exchange directory entries.
@@ -202,27 +203,114 @@ async def wait_for_backend(path: Path, app_pid: int) -> int:
             return pid
 
 
-def reset_accessibility_permission() -> None:
-    subprocess.run(
-        [
-            "/usr/bin/defaults",
-            "write",
-            BUNDLE_ID,
-            "accessibilityPermissionRequested",
-            "-bool",
-            "false",
-        ],
-        check=True,
+def backend_socket_path() -> Path:
+    return (
+        Path(pwd.getpwuid(os.getuid()).pw_dir)
+        / "Library/Application Support/Translator/run-app/backend.sock"
+    )
+
+
+def start_verified_app(target: Path, socket_path: Path) -> int:
+    pid = int(workspace("start", target))
+    if pid <= 0:
+        raise InstallError("Launch Services did not return a positive PID")
+    try:
+        backend_pid = asyncio.run(wait_for_backend(socket_path, pid))
+    except TimeoutError as error:
+        raise InstallError(f"backend ping timed out on {socket_path}") from error
+    log(f"Backend ping passed (app PID {pid}, child PID {backend_pid}).")
+    return pid
+
+
+def has_prior_accessibility_request() -> bool:
+    # Check only this key, before the new app can set it on its first launch.
+    result = subprocess.run(
+        ["/usr/bin/defaults", "read", BUNDLE_ID, ACCESSIBILITY_REQUESTED],
+        capture_output=True,
+        text=True,
+        check=False,
         timeout=10,
     )
+    if result.returncode == 0:
+        return True
+    if result.returncode == 1 and "does not exist" in result.stderr:
+        return False
+    raise InstallError("could not check Translator's previous Accessibility request")
+
+
+def reset_accessibility_permission() -> None:
     subprocess.run(
         ["/usr/bin/tccutil", "reset", "Accessibility", BUNDLE_ID],
         check=True,
         timeout=10,
     )
+    try:
+        subprocess.run(
+            [
+                "/usr/bin/defaults",
+                "write",
+                BUNDLE_ID,
+                ACCESSIBILITY_REQUESTED,
+                "-bool",
+                "false",
+            ],
+            check=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise InstallError(
+            f"Accessibility permission was reset, but the prompt flag could not be updated: {error}"
+        ) from error
 
 
-def report_accessibility(pid: int) -> None:
+def refresh_accessibility_after_activation(target: Path) -> int:
+    # The bundle has already passed its first launch and ping. macOS cannot restore
+    # a reset grant, so no failure from this point can roll back the bundle swap.
+    socket_path = backend_socket_path()
+    try:
+        workspace("stop", target)
+        ensure_socket_idle(socket_path)
+    except (OSError, ValueError, InstallError, subprocess.SubprocessError) as error:
+        raise InstallError(
+            f"Verified bundle retained; Accessibility refresh could not start: {error}"
+        ) from error
+
+    try:
+        log(
+            f"Active bundle verified. Resetting Accessibility for {BUNDLE_ID} before restarting it."
+        )
+        reset_accessibility_permission()
+    except (OSError, InstallError, subprocess.SubprocessError) as error:
+        try:
+            start_verified_app(target, socket_path)
+        except (
+            OSError,
+            ValueError,
+            AssertionError,
+            InstallError,
+            subprocess.SubprocessError,
+        ) as restart_error:
+            log(f"Could not restart the verified app: {restart_error}")
+        raise InstallError(
+            f"Verified bundle retained; Accessibility refresh failed: {error}. "
+            "Check Translator under System Settings > Privacy & Security > Accessibility."
+        ) from error
+
+    try:
+        return start_verified_app(target, socket_path)
+    except (
+        OSError,
+        ValueError,
+        AssertionError,
+        InstallError,
+        subprocess.SubprocessError,
+    ) as error:
+        raise InstallError(
+            f"Verified bundle retained after the Accessibility reset; restart or ping failed: {error}"
+        ) from error
+
+
+def read_accessibility_trust(pid: int) -> bool | None:
     # Translator already records its own AXIsProcessTrusted result at startup.
     try:
         result = subprocess.run(
@@ -245,12 +333,16 @@ def report_accessibility(pid: int) -> None:
             r"\[translator\] accessibility granted=(true|false)\b", result.stdout
         )
     except (OSError, subprocess.SubprocessError):
-        states = []
-    if states and states[-1] == "false":
+        return None
+    return states[-1] == "true" if states else None
+
+
+def report_accessibility(trusted: bool | None) -> None:
+    if trusted is False:
         log(
             "Accessibility is not granted. Enable Translator manually in System Settings > Privacy & Security > Accessibility."
         )
-    elif states:
+    elif trusted is True:
         log("Accessibility granted (reported by the launched app).")
     else:
         log(
@@ -265,7 +357,6 @@ def activate(
     *,
     live: bool,
     backup: tuple[Path, Path] | None = None,
-    refresh_accessibility: bool = False,
 ) -> int | None:
     """Activate the prepared bundle. A pair in backup publishes the old bundle first."""
     incoming_identity = directory_identity(incoming)
@@ -275,10 +366,7 @@ def activate(
     backup_copy_identity = directory_identity(backup[0]) if backup is not None else None
     backup_identity = directory_identity(backup[1]) if backup is not None else None
     current_exists = target_identity is not None
-    socket_path = (
-        Path(pwd.getpwuid(os.getuid()).pw_dir)
-        / "Library/Application Support/Translator/run-app/backend.sock"
-    )
+    socket_path = backend_socket_path()
     try:
         if directory_identity(target) != target_identity:
             raise InstallError(f"target changed during preparation: {target}")
@@ -300,17 +388,7 @@ def activate(
         verify_bundle(target)
         if not live:
             return None
-        if refresh_accessibility:
-            reset_accessibility_permission()
-        pid = int(workspace("start", target))
-        if pid <= 0:
-            raise InstallError("Launch Services did not return a positive PID")
-        try:
-            backend_pid = asyncio.run(wait_for_backend(socket_path, pid))
-        except TimeoutError as error:
-            raise InstallError(f"backend ping timed out on {socket_path}") from error
-        log(f"Backend ping passed (app PID {pid}, child PID {backend_pid}).")
-        return pid
+        return start_verified_app(target, socket_path)
     except BaseException:
         try:
             if directory_identity(target) == incoming_identity:
@@ -377,13 +455,18 @@ def run(
                 backup = None
 
             identity_changed = (
-                starting_identity is not None
+                live
+                and starting_identity is not None
                 and signing_identity_changed(target, incoming)
             )
-            if identity_changed:
-                log(
-                    "Signing identity changed. A live install will request Accessibility again; staging leaves it unchanged."
+            reinstall = (
+                live
+                and starting_identity is None
+                and (
+                    directory_identity(previous) is not None
+                    or has_prior_accessibility_request()
                 )
+            )
             log(f"Activating {target}; transaction files are in {work}")
             pid = activate(
                 incoming,
@@ -391,7 +474,6 @@ def run(
                 starting_identity,
                 live=live,
                 backup=backup,
-                refresh_accessibility=live and identity_changed,
             )
         except BaseException:
             # Keep the exact bundles and diagnostics if a failed recovery needs manual inspection.
@@ -402,7 +484,13 @@ def run(
         except OSError:
             log(f"The verified app is in place; cleanup files remain at {work}")
         if pid is not None:
-            report_accessibility(pid)
+            if identity_changed:
+                pid = refresh_accessibility_after_activation(target)
+            trusted = read_accessibility_trust(pid)
+            if reinstall and trusted is False:
+                pid = refresh_accessibility_after_activation(target)
+                trusted = read_accessibility_trust(pid)
+            report_accessibility(trusted)
         else:
             log("Staging complete. Embedded runtime checked; the GUI was not launched.")
         log(f"{action} complete: {target}")
