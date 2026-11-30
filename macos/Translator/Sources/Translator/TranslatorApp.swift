@@ -473,13 +473,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard translationMouseMonitors.isEmpty else { return }
         let mouseDown: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         if let monitor = NSEvent.addLocalMonitorForEvents(matching: mouseDown, handler: { [weak self] event in
-            MainActor.assumeIsolated { self?.dismissStandaloneTranslation(clickedWindow: event.window) }
+            MainActor.assumeIsolated { self?.dismissLatestTranslation(clickedWindow: event.window) }
             return event
         }) {
             translationMouseMonitors.append(monitor)
         }
         if let monitor = NSEvent.addGlobalMonitorForEvents(matching: mouseDown, handler: { [weak self] _ in
-            MainActor.assumeIsolated { self?.dismissStandaloneTranslation(clickedWindow: nil) }
+            MainActor.assumeIsolated { self?.dismissLatestTranslation(clickedWindow: nil) }
         }) {
             translationMouseMonitors.append(monitor)
         }
@@ -490,16 +490,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         translationMouseMonitors.removeAll()
     }
 
-    private func dismissStandaloneTranslation(clickedWindow: NSWindow?) {
-        // Dismissing an origin would also close its Anki draft. Keep that origin and
-        // all windows in an open translation chain available until explicitly closed.
-        guard translationPanels.count == 1,
-              let (id, panel) = translationPanels.first,
-              panel.isVisible, !panel.isCompact,
-              let window = panel.window, clickedWindow !== window,
-              windows[ankiWindowID(for: id)] == nil
-        else { return }
-        panel.dismiss()
+    private func dismissLatestTranslation(clickedWindow: NSWindow?) {
+        if let clickedWindow {
+            // The user may be reading or selecting text in an earlier translation.
+            guard !(clickedWindow is AnkiDialogWindow),
+                  !translationPanels.values.contains(where: { $0.window === clickedWindow })
+            else { return }
+        }
+
+        for id in translationOrder.reversed() {
+            // Closing a translation also closes its Anki draft, so skip origins
+            // with an open form as well as compact previews.
+            guard let panel = translationPanels[id], panel.isVisible, !panel.isCompact,
+                  windows[ankiWindowID(for: id)] == nil
+            else { continue }
+            panel.dismiss()
+            return
+        }
     }
 
     // MARK: - Windows

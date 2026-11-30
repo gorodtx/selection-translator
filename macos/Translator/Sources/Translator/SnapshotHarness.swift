@@ -1834,10 +1834,6 @@ final class SnapshotRunner {
         NSLog("PROBE two-translation-windows \(independent ? "PASS" : "FAIL") first=\(first.model.state.originalText) second=\(second.model.state.originalText)")
         NSLog("PROBE nested-selection-responder \(captured != nil && independent ? "PASS" : "FAIL") native selected text routed to hot key")
 
-        let chainClick = await clickOutsideTranslations(first, second)
-        let persistent = chainClick && first.isVisible && second.isVisible
-            && !first.model.isClosed && !second.model.isClosed
-        NSLog("PROBE outside-click-persists \(persistent ? "PASS" : "FAIL") open translation chain, click delivered=\(chainClick)")
         let minimizable = [first.window, second.window].compactMap { $0 }.contains {
             $0.styleMask.contains(.miniaturizable) || $0.standardWindowButton(.miniaturizeButton) != nil
         }
@@ -1883,7 +1879,7 @@ final class SnapshotRunner {
             NSLog("PROBE styled-close-button \(closed ? "PASS" : "FAIL")")
         }
 
-        await probeStandaloneOutsideClick()
+        await probeTranslationOutsideClicks()
         await probeHistoryNestedSelection()
         delegate.snapshotPresent(text: "set")
         await waitUntil(timeout: 25) { !delegate.snapshotModel.state.loading }
@@ -1896,30 +1892,51 @@ final class SnapshotRunner {
         await probeAnnouncementOverAnki()
     }
 
-    private func probeStandaloneOutsideClick() async {
+    private func probeTranslationOutsideClicks() async {
         guard let delegate else { return }
         delegate.snapshotPresent(text: "bank")
-        let standalone = delegate.snapshotPopup
-        await waitUntil(timeout: 10) { !standalone.model.state.loading }
+        let original = delegate.snapshotPopup
+        await waitUntil(timeout: 10) { !original.model.state.loading }
         let other = ProbeKeyPanel()
         other.makeKeyAndOrderFront(nil)
-        let remainsAbove = standalone.window?.level == .floating
-        let survivesFocusChange = standalone.isVisible && !standalone.model.isClosed
+        let remainsAbove = original.window?.level == .floating
+        let survivesFocusChange = original.isVisible && !original.model.isClosed
         other.close()
+        NSLog("PROBE translation-stays-open-on-focus-change \(remainsAbove && survivesFocusChange ? "PASS" : "FAIL")")
 
-        let outside = await clickOutsideTranslations(standalone)
-        let closed = outside && !standalone.isVisible && standalone.model.isClosed && standalone.sessionsEnded == 1
-        let dismissed = remainsAbove && survivesFocusChange && closed
-        NSLog("PROBE outside-click-dismisses-standalone \(dismissed ? "PASS" : "FAIL") click delivered=\(outside) floating=\(remainsAbove) focus preserved=\(survivesFocusChange) session closed=\(closed)")
+        delegate.snapshotHotKeyPress { "went" }
+        let latest = delegate.snapshotPopup
+        await waitUntil(timeout: 10) { !latest.model.state.loading }
+        if let window = original.window {
+            window.makeKey()
+            let point = NSPoint(x: 30, y: window.frame.height - 22)
+            let clicked = Self.sendMouseDown(to: window, at: point)
+            let preserved = clicked && original.isVisible && latest.isVisible
+                && !original.model.isClosed && !latest.model.isClosed
+            NSLog("PROBE inside-click-keeps-both-translations \(preserved ? "PASS" : "FAIL") click delivered=\(clicked)")
+        } else {
+            NSLog("PROBE inside-click-keeps-both-translations FAIL original window unavailable")
+        }
+
+        let firstClick = await clickOutsideTranslations(original, latest)
+        let latestClosed = firstClick && !latest.isVisible && latest.model.isClosed && latest.sessionsEnded == 1
+            && original.isVisible && !original.model.isClosed
+        NSLog("PROBE outside-click-closes-latest-only \(latestClosed ? "PASS" : "FAIL") click delivered=\(firstClick)")
+        let secondClick = await clickOutsideTranslations(original)
+        let originalClosed = secondClick && !original.isVisible && original.model.isClosed && original.sessionsEnded == 1
+        NSLog("PROBE next-outside-click-closes-previous \(originalClosed ? "PASS" : "FAIL") click delivered=\(secondClick)")
 
         delegate.snapshotHotKeyPress { nil }
         await waitUntil(timeout: 10) { delegate.snapshotPopup.isCompact }
         let compact = delegate.snapshotPopup
         let compactClick = await clickOutsideTranslations(compact)
-        let recalled = compactClick && compact.isCompact && compact.isVisible && compact.model.state.originalText == "bank"
+        let recalled = compactClick && compact.isCompact && compact.isVisible && compact.model.state.originalText == "went"
         NSLog("PROBE outside-click-preserves-compact \(recalled ? "PASS" : "FAIL") click delivered=\(compactClick) compact visible=\(compact.isVisible)")
 
-        delegate.snapshotPresent(text: "went")
+        delegate.snapshotPresent(text: "bank")
+        let free = delegate.snapshotPopup
+        await waitUntil(timeout: 10) { !free.model.state.loading }
+        delegate.snapshotPresent(text: "went", keepingOthers: true)
         let origin = delegate.snapshotPopup
         await waitUntil(timeout: 10) { !origin.model.state.loading }
         delegate.snapshotOpenAnkiFromPopup()
@@ -1927,8 +1944,11 @@ final class SnapshotRunner {
             NSLog("PROBE outside-click-preserves-anki-origin FAIL Add to Anki did not open")
             return
         }
-        let ankiClick = await clickOutsideTranslations(origin)
-        let protected = ankiClick && origin.isVisible && !origin.model.isClosed && anki.isVisible
+        let insideAnki = Self.sendMouseDown(to: anki, at: NSPoint(x: 10, y: 10))
+            && free.isVisible && !free.model.isClosed && origin.isVisible && anki.isVisible
+        let ankiClick = await clickOutsideTranslations(free, origin)
+        let protected = insideAnki && ankiClick && !free.isVisible && free.model.isClosed && free.sessionsEnded == 1
+            && origin.isVisible && !origin.model.isClosed && anki.isVisible
             && anki.level == .floating && !anki.hidesOnDeactivate
         NSLog("PROBE outside-click-preserves-anki-origin \(protected ? "PASS" : "FAIL") click delivered=\(ankiClick) origin visible=\(origin.isVisible) Anki visible=\(anki.isVisible)")
         anki.close()
@@ -1951,14 +1971,24 @@ final class SnapshotRunner {
         defer { other.close() }
         _ = await makeKey(other)
         let point = receiver.convert(NSPoint(x: 20, y: 20), to: nil)
-        guard let event = NSEvent.mouseEvent(
-            with: .leftMouseDown, location: point, modifierFlags: [],
-            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: other.windowNumber,
-            context: nil, eventNumber: 0, clickCount: 1, pressure: 1
-        ) else { return false }
-        NSApp.sendEvent(event)
-        guard let position = receiver.mouseDownLocation else { return false }
+        guard Self.sendMouseDown(to: other, at: point),
+              let position = receiver.mouseDownLocation else { return false }
         return panels.compactMap(\.window).allSatisfy { !$0.frame.contains(position) }
+    }
+
+    private static func sendMouseDown(to window: NSWindow, at point: NSPoint) -> Bool {
+        func mouseEvent(_ type: NSEvent.EventType) -> NSEvent? {
+            NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0
+            )
+        }
+        guard let down = mouseEvent(.leftMouseDown), down.window === window,
+              let up = mouseEvent(.leftMouseUp) else { return false }
+        NSApp.postEvent(up, atStart: false)
+        NSApp.sendEvent(down)
+        return true
     }
 
     private func probeHistoryNestedSelection() async {
