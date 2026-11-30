@@ -1,7 +1,7 @@
 name: Browser demo
 on:
   push:
-    branches: [mac]
+    branches: [main]
     paths: [web/**, web_backend/**, deploy/translator/**, tests/test_web_backend.py, pyproject.toml, uv.lock, .github/workflows/web-demo.yml]
   pull_request:
     paths: [web/**, web_backend/**, deploy/translator/**, tests/test_web_backend.py, pyproject.toml, uv.lock, .github/workflows/web-demo.yml]
