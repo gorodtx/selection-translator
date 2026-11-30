@@ -138,7 +138,10 @@ def test_build_release_manifest_cli_includes_db_bundle_reference(
     assert payload["db_bundle"]["tag"] == "db-123456789abc"
 
 
-def test_release_manifest_stays_linux_only_without_macos_assets(tmp_path: Path) -> None:
+@pytest.mark.parametrize("tag", ["v9.9.9", "linux-v9.9.9", "linux-v9.9.9-rc.1"])
+def test_release_manifest_stays_linux_only_without_macos_assets(
+    tmp_path: Path, tag: str
+) -> None:
     from dev.scripts.release_metadata import build_release_manifest
 
     assets = tmp_path / "assets"
@@ -150,12 +153,13 @@ def test_release_manifest_stays_linux_only_without_macos_assets(tmp_path: Path) 
 
     manifest = build_release_manifest(
         repo="gorodtx/selection_translator_anki",
-        release_tag="v9.9.9",
+        release_tag=tag,
         assets_dir=assets,
         install_script=install,
         db_bundle={"tag": "db-test"},
     )
 
+    assert manifest["release"]["tag"] == tag
     assert manifest["platforms"] == ["linux-gnome"]
     assert set(manifest["code_assets"]) == {
         "translator-app.tar.gz",

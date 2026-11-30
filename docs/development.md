@@ -89,6 +89,10 @@ License repository — [LICENSE](../LICENSE). Лицензия application sourc
 
 Нужен запущенный Anki с AnkiConnect; выбор колоды/note type и поля проверяются отдельно. Любой add/update/merge записывает данные: developer диагностика не должна пользоваться личной collection как fixture. Настройки полей/model creation, prepare/apply RPC и acceptance — в [macos.md](macos.md) и [эпике приложения](release/EPIC-02-APPLICATION.md). Работающий backend не доказывает запись/duplicate/media в точном пользовательском профиле.
 
+## Общая ветка и версии платформ
+
+Вся активная разработка идёт через короткие ветки и PR в общую `main`; постоянные ветки `mac`, `gnome`, `windows` и `dev` не используются. Релизы не зависят от имени ветки: тег `macos-vX.Y.Z`, `linux-vX.Y.Z` или `windows-vX.Y.Z` указывает на проверенный коммит `main` и запускает независимый SemVer-выпуск соответствующей платформы. Допустимы суффиксы `-rc.N`. Один коммит может иметь теги нескольких платформ. Старые теги и опубликованные assets остаются неизменными.
+
 ## Проверки и доставка
 
 ```bash

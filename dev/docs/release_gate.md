@@ -4,14 +4,14 @@ This project ships production artifacts for **Linux GNOME**.
 
 ## 1) Immutable release policy
 
-- Versioning: `vMAJOR.MINOR.PATCH` (+ optional `-rc.N`).
+- Versioning: `linux-vMAJOR.MINOR.PATCH` (+ optional `-rc.N`).
 - Existing tags/releases are never replaced.
 - Any hotfix after publish is a new PATCH tag.
 
 ## 2) Preflight before publishing
 
 ```bash
-dev/scripts/release_preflight.sh vX.Y.Z
+dev/scripts/release_preflight.sh linux-vX.Y.Z
 ```
 
 What it enforces:
@@ -25,7 +25,7 @@ What it enforces:
 The default preflight is code-only: it checks small GitHub asset metadata and
 never copies, hashes or uploads SQLite. GitHub access must already be configured;
 an inaccessible or mismatched DB release fails instead of assuming a tag is enough.
-For an intentional DB update, run `dev/scripts/release_preflight.sh vX.Y.Z --build-db`.
+For an intentional DB update, run `dev/scripts/release_preflight.sh linux-vX.Y.Z --build-db`.
 This explicit mode builds and verifies local DB bytes and requires publishing
 the new immutable DB bundle separately. A code release reuses the pinned bundle.
 Checksum checks support both Linux `sha256sum` and macOS `shasum`.
@@ -49,7 +49,7 @@ Checksum checks support both Linux `sha256sum` and macOS `shasum`.
 
 This project now publishes two immutable artifact layers:
 
-1. Code release per `vMAJOR.MINOR.PATCH`
+1. Code release per `linux-vMAJOR.MINOR.PATCH`
    - `install.sh`
    - `release-manifest.json`
    - `release-assets.sha256`

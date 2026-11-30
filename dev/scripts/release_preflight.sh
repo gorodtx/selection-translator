@@ -20,8 +20,8 @@ fail() {
 usage() {
   cat <<USAGE
 Usage:
-  dev/scripts/release_preflight.sh vX.Y.Z [--code-only|--build-db]
-  dev/scripts/release_preflight.sh vX.Y.Z-rc.N [--code-only|--build-db]
+  dev/scripts/release_preflight.sh linux-vX.Y.Z [--code-only|--build-db]
+  dev/scripts/release_preflight.sh linux-vX.Y.Z-rc.N [--code-only|--build-db]
 
 The script does not publish anything.
 It validates immutable release constraints and builds code release assets.
@@ -32,8 +32,8 @@ USAGE
 
 require_tag() {
   [[ -n "${TAG}" ]] || fail "missing tag"
-  if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-    fail "tag must match vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N"
+  if [[ ! "${TAG}" =~ ^linux-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+    fail "tag must match linux-vMAJOR.MINOR.PATCH or linux-vMAJOR.MINOR.PATCH-rc.N"
   fi
 }
 
@@ -102,7 +102,7 @@ DB bundle tag: ${db_tag}
 DB bundle published assets verified: ${db_on_origin}
 
 Next commands:
-  git -C "${ROOT_DIR}" push origin gnome
+  git -C "${ROOT_DIR}" push origin main
 STEPS
 
   if [[ "${db_on_origin}" != "1" ]]; then

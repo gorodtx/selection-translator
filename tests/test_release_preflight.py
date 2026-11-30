@@ -119,7 +119,7 @@ def test_default_preflight_requires_verified_bundle_without_local_databases(
     test_env = dict(os.environ)
     test_env["PATH"] = f"{bin_dir}:{test_env['PATH']}"
     completed = subprocess.run(
-        ["bash", str(scripts / "release_preflight.sh"), "v9.9.9"],
+        ["bash", str(scripts / "release_preflight.sh"), "linux-v9.9.9"],
         env=test_env,
         capture_output=True,
         text=True,
@@ -133,6 +133,7 @@ def test_default_preflight_requires_verified_bundle_without_local_databases(
         return
     assert completed.returncode == 0, completed.stdout + completed.stderr
     assert "existing published DB bundle verified" in completed.stdout
+    assert "push origin main" in completed.stdout
     assert "gh release create db-" not in completed.stdout
 
 

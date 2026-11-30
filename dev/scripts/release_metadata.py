@@ -158,7 +158,12 @@ def build_release_manifest(
     db_bundle: Mapping[str, Any],
     install_script: Path | None = None,
 ) -> dict[str, Any]:
-    macos_assets = macos_code_asset_files(release_tag)
+    legacy_tag = (
+        f"v{release_tag.removeprefix('linux-v')}"
+        if release_tag.startswith("linux-v")
+        else release_tag
+    )
+    macos_assets = macos_code_asset_files(legacy_tag)
     macos_only = release_tag.startswith(MACOS_TAG_PREFIX)
     if macos_only:
         code_assets = {name: assets_dir / name for name in macos_assets}

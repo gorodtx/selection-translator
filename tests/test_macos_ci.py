@@ -47,6 +47,18 @@ def test_pushes_on_main_and_only_macos_tags_trigger_the_workflow() -> None:
     assert set(triggers) == {"push", "pull_request", "workflow_dispatch"}
 
 
+def test_shared_matrix_accepts_each_platform_release_tag() -> None:
+    workflow = REPO_ROOT / ".github/workflows/ci-matrix.yml"
+    triggers = yaml.load(workflow.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)[
+        "on"
+    ]
+    assert triggers["push"] == {
+        "branches": ["main"],
+        "tags": ["macos-v*", "linux-v*", "windows-v*"],
+    }
+    assert "^(macos|linux|windows)-v" in workflow.read_text(encoding="utf-8")
+
+
 def test_workflow_declares_the_expected_job_graph() -> None:
     jobs = _jobs()
 

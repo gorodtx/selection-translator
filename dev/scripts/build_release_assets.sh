@@ -28,8 +28,8 @@ validate_release_tag() {
   if [[ -z "${RELEASE_TAG}" ]]; then
     return
   fi
-  if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
-    fail "TRANSLATOR_RELEASE_TAG must match vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-rc.N"
+  if [[ ! "${RELEASE_TAG}" =~ ^linux-v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+    fail "TRANSLATOR_RELEASE_TAG must match linux-vMAJOR.MINOR.PATCH or linux-vMAJOR.MINOR.PATCH-rc.N"
   fi
 }
 

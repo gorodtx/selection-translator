@@ -1184,7 +1184,7 @@ Usage: $0 [install|update|remove|rollback|healthcheck]
 
 Environment overrides:
   TRANSLATOR_RELEASE_REPO=owner/repo
-  TRANSLATOR_RELEASE_TAG=vX.Y.Z
+  TRANSLATOR_RELEASE_TAG=linux-vX.Y.Z
   TRANSLATOR_ASSETS_BASE_URL=https://.../download
   TRANSLATOR_RELEASE_MANIFEST_ASSET=release-manifest.json
   TRANSLATOR_RELEASE_MANIFEST_URL=https://.../release-manifest.json
