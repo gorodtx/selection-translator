@@ -56,7 +56,9 @@ def test_shared_matrix_accepts_each_platform_release_tag() -> None:
         "branches": ["main"],
         "tags": ["macos-v*", "linux-v*", "windows-v*"],
     }
-    assert "^(macos|linux|windows)-v" in workflow.read_text(encoding="utf-8")
+    text = workflow.read_text(encoding="utf-8")
+    assert "^(macos|linux|windows)-v" in text
+    assert "macos-latest" not in text
 
 
 def test_shared_matrix_does_not_use_secrets_in_step_conditions() -> None:
@@ -94,6 +96,8 @@ def test_workflow_declares_the_expected_job_graph() -> None:
         "bundle",
         "notarize",
     }
+    assert jobs["sidecar"]["needs"] == ["gate"]
+    assert jobs["shell"]["needs"] == ["sidecar"]
     assert jobs["bundle"]["needs"] == ["gate", "sidecar", "shell", "linux-parity"]
     assert jobs["notarize"]["needs"] == ["bundle"]
     assert jobs["linux-parity"]["runs-on"] == "ubuntu-latest"

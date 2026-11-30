@@ -105,6 +105,7 @@ jobs:
 
   sidecar:
     name: swift sidecar
+    needs: [gate]
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
@@ -159,6 +160,7 @@ jobs:
 
   shell:
     name: swiftui shell
+    needs: [sidecar]
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
