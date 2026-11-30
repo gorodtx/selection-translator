@@ -4,9 +4,15 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import sys
 from typing import Final
 
-from desktop_app.platform.paths import CONFIG_DIR_ENV, config_dir, is_macos
+from desktop_app.platform.paths import (
+    CONFIG_DIR_ENV,
+    config_dir,
+    is_macos,
+    user_config_home,
+)
 from translate_logic.models import SourceToggles
 
 CONFIG_DIR_NAME: Final[str] = "translator"
@@ -51,6 +57,8 @@ class AppConfig:
 def config_path() -> Path:
     if is_macos() or os.environ.get(CONFIG_DIR_ENV, "").strip():
         return config_dir() / CONFIG_FILE_NAME
+    if sys.platform.startswith("win"):
+        return user_config_home() / CONFIG_DIR_NAME / CONFIG_FILE_NAME
     default_base = Path.home() / ".config"
     default_path = default_base / CONFIG_DIR_NAME / CONFIG_FILE_NAME
     xdg_home = os.environ.get("XDG_CONFIG_HOME")

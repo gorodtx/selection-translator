@@ -12,9 +12,9 @@ import { Button } from "resource:///org/gnome/shell/ui/panelMenu.js";
 import * as PopupMenu from "resource:///org/gnome/shell/ui/popupMenu.js";
 import * as Util from "resource:///org/gnome/shell/misc/util.js";
 
-const BUS_NAME = "com.translator.desktop";
-const OBJECT_PATH = "/com/translator/desktop";
-const INTERFACE_NAME = "com.translator.desktop";
+const DEFAULT_BUS_NAME = "com.translator.desktop";
+const DEFAULT_OBJECT_PATH = "/com/translator/desktop";
+const DEFAULT_INTERFACE_NAME = "com.translator.desktop";
 const HOTKEY_SETTING = "hotkey";
 const INDICATOR_NAME = "Translator";
 const HISTORY_LABEL = "History";

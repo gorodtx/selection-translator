@@ -2,7 +2,8 @@
 
 <p align="center">
   <a href="https://github.com/gorodtx/selection_translator_anki/releases/download/v0.3.1-rc.2/Translator-0.3.1-macos-arm64.dmg"><strong>🍎 Скачать для Mac</strong></a> ·
-  <a href="https://github.com/gorodtx/selection_translator_anki/tree/gnome#русский"><strong>🐧 GNOME / Arch Linux</strong></a> ·
+  <a href="docs/development.md"><strong>🐧 GNOME / Arch Linux</strong></a> ·
+  <a href="docs/windows_bootstrap.md"><strong>Windows bootstrap</strong></a> ·
   <a href="https://github.com/gorodtx/selection_translator_anki/issues">💬 Обратная связь</a>
 </p>
 

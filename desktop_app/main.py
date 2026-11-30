@@ -5,11 +5,22 @@ import os
 from pathlib import Path
 import sys
 
-from desktop_app.app import TranslatorApp
 from desktop_app.config import config_path
-from desktop_app.platform.paths import config_dir, is_windows
+from desktop_app.platform.paths import (
+    CONFIG_DIR_ENV,
+    config_dir,
+    is_macos,
+    runtime_state_home,
+)
+from desktop_app.runtime_namespace import runtime_namespace
 
 _lock_handle: io.TextIOWrapper | None = None
+
+
+def _state_dir() -> Path:
+    if is_macos() or os.environ.get(CONFIG_DIR_ENV, "").strip():
+        return config_dir()
+    return runtime_state_home(runtime_namespace())
 
 
 def _reset_if_requested() -> None:
@@ -23,11 +34,11 @@ def _reset_if_requested() -> None:
     except OSError:
         pass
     try:
-        base = config_dir()
-        pid_path = base / "app.pid"
+        state_dir = _state_dir()
+        pid_path = state_dir / "app.pid"
         if pid_path.exists():
             pid_path.unlink()
-        lock_path = base / "app.lock"
+        lock_path = state_dir / "app.lock"
         if lock_path.exists():
             lock_path.unlink()
     except OSError:
@@ -35,16 +46,10 @@ def _reset_if_requested() -> None:
 
 
 def _lock_path() -> Path:
-    return config_dir() / "app.lock"
+    return _state_dir() / "app.lock"
 
 
 def _acquire_single_instance_lock() -> bool:
-    if is_windows():
-        return True
-    try:
-        import fcntl
-    except ImportError:
-        return True
     lock_path = _lock_path()
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,11 +57,31 @@ def _acquire_single_instance_lock() -> bool:
         return True
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
     handle = os.fdopen(fd, "r+", encoding="utf-8")
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        handle.close()
-        return False
+    if sys.platform.startswith("linux"):
+        try:
+            import fcntl
+        except ImportError:
+            handle.close()
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            handle.close()
+            return False
+    elif sys.platform.startswith("win"):
+        try:
+            import msvcrt
+        except ImportError:
+            handle.close()
+            return True
+        try:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"\0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            handle.close()
+            return False
     handle.seek(0)
     handle.truncate()
     handle.write(str(os.getpid()))
@@ -67,6 +92,8 @@ def _acquire_single_instance_lock() -> bool:
 
 
 def main() -> None:
+    from desktop_app.app import TranslatorApp
+
     _reset_if_requested()
     if not _acquire_single_instance_lock():
         return

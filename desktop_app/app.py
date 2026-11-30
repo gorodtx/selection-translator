@@ -5,6 +5,8 @@ import logging
 import os
 import time
 from collections.abc import Callable
+import sys
+import threading
 
 from desktop_app.infrastructure.adapters.clipboard_writer import ClipboardWriter
 from desktop_app.infrastructure.anki import AnkiListResult
@@ -19,6 +21,8 @@ from desktop_app.presentation.controllers.settings_controller import (
     AnkiStatus,
 )
 from desktop_app.application.use_cases.translation_executor import TranslationExecutor
+from desktop_app.platform import PlatformAdapter, resolve_platform_adapter
+from desktop_app.platform.windows_ipc import WindowsIpcService
 from desktop_app.presentation.dbus.service import DbusService
 from desktop_app.infrastructure.services.container import AppServices
 from desktop_app import gtk_types
@@ -44,8 +48,10 @@ class TranslatorApp(gtk_types.Gtk.Application):
         super().__init__(application_id=GTK_APP_ID)
         self._config = load_config()
         self._services = AppServices.create()
+        self._platform: PlatformAdapter = resolve_platform_adapter()
         self._clipboard_writer = ClipboardWriter()
         self._dbus_service: DbusService | None = None
+        self._windows_ipc_service: WindowsIpcService | None = None
         self._anki_controller: AnkiController | None = None
         self._settings_controller: SettingsController | None = None
         self._translation_controller: TranslationController | None = None
@@ -88,6 +94,9 @@ class TranslatorApp(gtk_types.Gtk.Application):
         if self._dbus_service is not None:
             self._dbus_service.close()
             self._dbus_service = None
+        if self._windows_ipc_service is not None:
+            self._windows_ipc_service.close()
+            self._windows_ipc_service = None
         if self._translation_controller is not None:
             self._translation_controller.cancel_tasks()
         self._services.stop()
@@ -129,9 +138,7 @@ class TranslatorApp(gtk_types.Gtk.Application):
     def _schedule_controller_warmup(self) -> None:
         if self._controller_warmup_source_id is not None:
             return
-        self._controller_warmup_source_id = GLib.idle_add(
-            self._warmup_controllers_idle
-        )
+        self._controller_warmup_source_id = GLib.idle_add(self._warmup_controllers_idle)
 
     def _warmup_controllers_idle(self) -> bool:
         self._controller_warmup_source_id = None
@@ -174,6 +181,13 @@ class TranslatorApp(gtk_types.Gtk.Application):
             hotkey=True,
             source="dbus",
         )
+
+    def _on_ipc_translate(self, text: str) -> None:
+        GLib.idle_add(self._dispatch_ipc_translate, text)
+
+    def _dispatch_ipc_translate(self, text: str) -> bool:
+        self._on_dbus_translate(text)
+        return False
 
     def _on_dbus_get_anki_status(self, reply: Callable[[AnkiStatus], None]) -> None:
         if not self._ensure_controllers_ready():
@@ -273,8 +287,50 @@ class TranslatorApp(gtk_types.Gtk.Application):
             return
         self._translation_controller.show_history_window()
 
+    def _on_ipc_show_history(self) -> None:
+        GLib.idle_add(self._dispatch_ipc_show_history)
+
+    def _dispatch_ipc_show_history(self) -> bool:
+        self._show_history()
+        return False
+
     def _open_settings(self) -> None:
-        return None
+        self._platform.open_settings()
+
+    def _on_ipc_show_settings(self) -> None:
+        GLib.idle_add(self._dispatch_ipc_show_settings)
+
+    def _dispatch_ipc_show_settings(self) -> bool:
+        self._open_settings()
+        return False
+
+    def _on_ipc_get_anki_status(self) -> dict[str, str]:
+        fallback = self._fallback_anki_status()
+        payload = {
+            "model_status": fallback.model_status,
+            "deck_status": fallback.deck_status,
+            "deck_name": fallback.deck_name,
+        }
+        if not sys.platform.startswith("win"):
+            return payload
+        done = threading.Event()
+
+        def _reply(status: AnkiStatus) -> None:
+            payload["model_status"] = status.model_status
+            payload["deck_status"] = status.deck_status
+            payload["deck_name"] = status.deck_name
+            done.set()
+
+        def _request() -> bool:
+            try:
+                self._on_dbus_get_anki_status(_reply)
+            except Exception:
+                done.set()
+            return False
+
+        GLib.idle_add(_request)
+        done.wait()
+        return payload
 
     def _on_settings_saved(self, config: AppConfig) -> None:
         self._config = config

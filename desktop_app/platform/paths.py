@@ -27,15 +27,38 @@ def is_windows() -> bool:
     return sys.platform == "win32"
 
 
+def user_config_home() -> Path:
+    if is_windows():
+        appdata = os.environ.get("APPDATA", "").strip()
+        if appdata:
+            return Path(appdata)
+        return Path.home() / "AppData" / "Roaming"
+    if is_macos():
+        return Path.home() / "Library" / "Application Support"
+    xdg_home = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg_home:
+        return Path(xdg_home)
+    return Path.home() / ".config"
+
+
+def runtime_state_home(namespace: str) -> Path:
+    normalized = namespace.strip() or _LINUX_DIR_NAME
+    if is_windows():
+        local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+        base = (
+            Path(local_appdata) if local_appdata else Path.home() / "AppData" / "Local"
+        )
+        return base / normalized
+    return user_config_home() / normalized
+
+
 def config_dir() -> Path:
     override = _env_path(CONFIG_DIR_ENV)
     if override is not None:
         return override
     if is_macos():
-        return Path.home() / "Library" / "Application Support" / _MAC_DIR_NAME
-    xdg_home = os.environ.get("XDG_CONFIG_HOME")
-    base = Path(xdg_home) if xdg_home else Path.home() / ".config"
-    return base / _LINUX_DIR_NAME
+        return user_config_home() / _MAC_DIR_NAME
+    return user_config_home() / _LINUX_DIR_NAME
 
 
 def data_dir() -> Path:

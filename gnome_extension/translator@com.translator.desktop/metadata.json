@@ -4,5 +4,8 @@
   "description": "Translate primary selection via a Python D-Bus backend.",
   "version": 2,
   "shell-version": ["49", "50"],
-  "settings-schema": "org.gnome.shell.extensions.translator"
+  "settings-schema": "org.gnome.shell.extensions.translator",
+  "x-translator-bus-name": "com.translator.desktop",
+  "x-translator-dbus-interface": "com.translator.desktop",
+  "x-translator-object-path": "/com/translator/desktop"
 }
