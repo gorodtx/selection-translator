@@ -31,6 +31,12 @@ import Testing
         #expect(text.query(from: 0, through: 4) == "NASA don’t B2B café")
     }
 
+    @Test func classifiesWholeUnicodeTokensIncludingSupplementaryScalars() {
+        let tokens = ["e\u{301}", "😀É", "A𐌰", "👩‍💻", "LatinК", "Å", ""]
+        #expect(tokens.map { ScreenCaptureText.Token(text: $0, bounds: .zero, line: 0).isTranslatable }
+                == [true, true, false, false, false, true, false])
+    }
+
     @Test func retainsOnlyTheSelectedSpanWhenATokenCannotBeCleaned() {
         let text = ScreenCaptureText(tokens: [
             .init(text: "outside", bounds: .zero, line: 0),

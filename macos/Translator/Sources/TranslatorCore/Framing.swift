@@ -10,14 +10,17 @@ public struct LineFramer: Sendable {
 
     /// Feed a chunk; returns every complete line (without the trailing newline).
     public mutating func append(_ chunk: Data) -> [Data] {
-        buffer.append(chunk)
         var lines: [Data] = []
-        while let newline = buffer.firstIndex(of: 0x0A) {
-            var line = buffer.subdata(in: buffer.startIndex..<newline)
-            if line.last == 0x0D { line.removeLast() }
-            lines.append(line)
-            buffer.removeSubrange(buffer.startIndex...newline)
+        var start = chunk.startIndex
+        // The saved tail was already scanned. Look only in the new bytes.
+        while let newline = chunk[start...].firstIndex(of: 0x0A) {
+            buffer.append(contentsOf: chunk[start..<newline])
+            if buffer.last == 0x0D { buffer.removeLast() }
+            lines.append(buffer)
+            buffer = Data()
+            start = chunk.index(after: newline)
         }
+        buffer.append(contentsOf: chunk[start...])
         if buffer.count > Self.maxLineBytes {
             // A malicious or broken peer; drop the unbounded partial line.
             buffer.removeAll(keepingCapacity: false)

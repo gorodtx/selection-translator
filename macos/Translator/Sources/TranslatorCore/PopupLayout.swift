@@ -260,9 +260,9 @@ public enum KeyGlyphs {
 public enum PopupSpeech {
     /// The headword and its first translation, a sentence's translation, the reason the
     /// lookup failed, or that nothing was found.
-    public static func summary(for state: ViewState, error: String?) -> String {
+    public static func summary(for state: ViewState, error: String?, result: PopupResult? = nil) -> String {
         let query = state.originalText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let result = PopupResult(state)
+        let result = result ?? PopupResult(state)
         guard !result.isEmpty else {
             if let error, !error.isEmpty { return error }
             return "No translation for “\(query)”."

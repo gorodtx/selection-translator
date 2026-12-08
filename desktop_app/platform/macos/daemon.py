@@ -348,7 +348,7 @@ class BackendApi:
                     ErrorCode.NOT_READY, "downloads are not available here"
                 )
             try:
-                pending = self._downloader.start()
+                pending = await self._downloader.start()
             except LockError as exc:
                 raise ProtocolDecodeError(ErrorCode.INTERNAL, str(exc)) from exc
             return {"started": self._downloader.is_running, "files": list(pending)}
@@ -400,7 +400,7 @@ class BackendApi:
             "pid": os.getpid(),
             "platform": sys.platform,
             "socket": str(self._socket_path),
-            "db": db_status(),
+            "db": await asyncio.to_thread(db_status),
             "engines": engines,
         }
 
@@ -537,6 +537,8 @@ class Daemon:
         finally:
             logger.info("backend shutting down")
             await server.stop()
+            downloader.cancel()
+            await downloader.wait()
             session.cancel()
             await history.close()
             await _close_services(services)

@@ -129,6 +129,7 @@ final class SnapshotRunner {
                 if scenes.contains("probes") { await popupProbes() }
             }
             if scenes.contains("screen-capture") { await screenCaptureSettingsProbe() }
+            if scenes.contains("probes") || scenes.contains("screen-capture") { await responsivenessProbes() }
             NSLog("[snapshot] done")
             BackendBootstrap.shared.stop()
             exit(0)
@@ -543,6 +544,54 @@ final class SnapshotRunner {
         if !dismissed { delegate.snapshotEndScreenCapture() }
     }
 
+    private func responsivenessProbes() async {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("original", forType: .string)
+        let copied = await SelectionCapture.captureCopy(on: board) {
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(30))
+                board.clearContents()
+                board.setString("  selected phrase  ", forType: .string)
+            }
+            return true
+        }
+        let restored = board.string(forType: .string) == "original"
+        NSLog("PROBE delayed-private-pasteboard \(copied == "selected phrase" && restored ? "PASS" : "FAIL")")
+        var focused = true
+        let interrupted = await SelectionCapture.captureCopy(on: board, valid: { focused }) {
+            Task { @MainActor in
+                focused = false
+                board.clearContents()
+                board.setString("new clipboard owner", forType: .string)
+            }
+            return true
+        }
+        let kept = interrupted == nil && board.string(forType: .string) == "new clipboard owner"
+        NSLog("PROBE copy-focus-change \(kept ? "PASS" : "FAIL")")
+        let cancelled = Task { @MainActor in
+            await SelectionCapture.captureCopy(on: board) {
+                board.clearContents()
+                board.setString("unexpected", forType: .string)
+                return true
+            }
+        }
+        cancelled.cancel()
+        let noCopy = await cancelled.value == nil && board.string(forType: .string) == "new clipboard owner"
+        NSLog("PROBE cancelled-copy \(noCopy ? "PASS" : "FAIL")")
+        guard let delegate else { return }
+        let lookup = TranslationModel(app: delegate.model)
+        lookup.state = ViewState(original: "look", translationRaw: "смотреть",
+                                examples: [ExampleItem(en: "Look at this.")])
+        let first = lookup.popupResult
+        let compact = CompactTranslation(result: lookup.popupResult)
+        lookup.state.examples = [ExampleItem(en: "Look up.")]
+        let changed = lookup.popupResult
+        let valid = first.examples.first?.en == "Look at this." && compact.example == first.examples.first?.en
+            && changed.examples.first?.en == "Look up." && changed.translations == first.translations
+        NSLog("PROBE popup-display-content-invalidation \(valid ? "PASS" : "FAIL")")
+    }
+
     private func screenCaptureSettingsProbe() async {
         guard let delegate, AppDefaults.isIsolated else {
             NSLog("PROBE screen-capture-settings SKIP requires isolated defaults")
@@ -758,7 +807,7 @@ final class SnapshotRunner {
             let point = NSPoint(x: PopupMetrics.textInset + prefixWidth + 12, y: compactWindow.frame.height - 94)
             Self.postClick(at: point, count: 2, in: compactWindow)
             try? await Task.sleep(for: .milliseconds(200))
-            let selected = SelectionCapture.localSelection(in: compactWindow)
+            let selected = await SelectionCapture.localSelection(in: compactWindow)
             NSLog("PROBE compact-\(appearance)-highlight-selection \(selected == "bank" ? "PASS" : "FAIL") selected=\(selected ?? "-")")
             compactWindow.makeFirstResponder(nil)
         } else {
@@ -2283,7 +2332,7 @@ final class SnapshotRunner {
         if ankiStandIn {
             Self.click(at: NSPoint(x: 130, y: firstAnki.frame.height - 60), count: 2, in: firstAnki)
             try? await Task.sleep(for: .milliseconds(200))
-            if let text = SelectionCapture.localSelection(in: firstAnki) {
+            if let text = await SelectionCapture.localSelection(in: firstAnki) {
                 delegate.snapshotHotKeyPress { text }
                 let nested = delegate.snapshotPopup
                 await waitUntil(timeout: 10) { !nested.model.state.loading }
@@ -2482,7 +2531,7 @@ final class SnapshotRunner {
             let point = NSPoint(x: 30, y: firstWindow.frame.height - 22)
             Self.postClick(at: point, count: 2, in: firstWindow)
             try? await Task.sleep(for: .milliseconds(200))
-            captured = SelectionCapture.localSelection(in: firstWindow)
+            captured = await SelectionCapture.localSelection(in: firstWindow)
             NSLog("PROBE popup-content-selectable \(captured == "bank" ? "PASS" : "SKIP") synthetic double-click, selected=\(captured ?? "-")")
         } else {
             NSLog("PROBE popup-content-selectable SKIP panel not key")
@@ -2497,7 +2546,7 @@ final class SnapshotRunner {
             firstWindow.contentView = selection
             firstWindow.makeFirstResponder(selection)
             selection.setSelectedRange(NSRange(location: 0, length: 4))
-            captured = SelectionCapture.localSelection(in: firstWindow)
+            captured = await SelectionCapture.localSelection(in: firstWindow)
             firstWindow.contentView = originalContent
         }
         delegate.snapshotHotKeyPress { captured }
@@ -2684,7 +2733,7 @@ final class SnapshotRunner {
         let topLine = NSPoint(x: row.minX + 24, y: table.isFlipped ? row.minY + 10 : row.maxY - 10)
         Self.click(at: table.convert(topLine, to: nil), count: 2, in: window)
         try? await Task.sleep(for: .milliseconds(200))
-        guard let text = SelectionCapture.localSelection(in: window) else {
+        guard let text = await SelectionCapture.localSelection(in: window) else {
             NSLog("PROBE history-nested-selection SKIP synthetic word selection was not available")
             return
         }

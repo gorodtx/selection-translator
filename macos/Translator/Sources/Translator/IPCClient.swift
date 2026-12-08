@@ -5,7 +5,8 @@ import TranslatorCore
 /// NDJSON client for the Python backend over a Unix domain socket.
 ///
 /// One background thread owns the socket: it connects (retrying), reads frames, and feeds
-/// them back. The socket lock serializes writes and guards their descriptor. Events
+/// them back. A serial writer keeps whole requests ordered without holding the state
+/// lock during socket I/O. Events
 /// reach the main actor in wire order independently of the request continuations.
 final class IPCClient: @unchecked Sendable {
     enum ConnectionState: Equatable {
@@ -19,31 +20,29 @@ final class IPCClient: @unchecked Sendable {
     /// `ReconnectPolicy`.
     static let retryLimit = ReconnectPolicy().burstAttempts
     static let retryDelay: TimeInterval = ReconnectPolicy().burstDelay
-    static let requestTimeout: TimeInterval = 30
+    private let requestTimeout: TimeInterval
 
     private let socketPath: String
     private let windowSession: Bool
-    private let lock = NSLock()
+    private let lock = NSCondition()
+    private let writer = DispatchQueue(label: "translator.ipc.write", qos: .userInitiated)
     private var fd: Int32 = -1
+    private var handshakeFD: Int32 = -1
+    private var activeWrite: (key: String, socket: Int32)?
+    private var generation: UInt64 = 0
     private var reader: Thread?
     private var nextId = 1
     private var pending: [String: (Result<Data, Error>) -> Void] = [:]
     private var stopping = false
-    private var framer = LineFramer()
+    private var restartRequested = false
     private let policy: ReconnectPolicy
 
     var onEvent: (@MainActor (IPCEvent) -> Void)?
     var onStateChange: (@MainActor (ConnectionState) -> Void)?
 
-    private(set) var state: ConnectionState = .idle {
-        didSet {
-            guard state != oldValue, let handler = onStateChange else { return }
-            let value = state
-            Task { @MainActor in handler(value) }
-        }
-    }
-
-    init(socketPath: String, policy: ReconnectPolicy = ReconnectPolicy(), windowSession: Bool = false) {
+    init(socketPath: String, policy: ReconnectPolicy = ReconnectPolicy(),
+         windowSession: Bool = false, requestTimeout: TimeInterval = 30) {
+        self.requestTimeout = requestTimeout
         self.socketPath = socketPath
         self.policy = policy
         self.windowSession = windowSession
@@ -60,26 +59,40 @@ final class IPCClient: @unchecked Sendable {
 
     func start() {
         lock.lock()
-        let alreadyRunning = reader != nil && !stopping
+        defer { lock.unlock() }
+        if reader != nil {
+            if stopping { restartRequested = true }
+            return
+        }
+        startReaderLocked()
+    }
+
+    private func startReaderLocked() {
         stopping = false
-        lock.unlock()
-        guard !alreadyRunning else { return }
-        let thread = Thread { [weak self] in self?.runLoop() }
+        restartRequested = false
+        generation &+= 1
+        let current = generation
+        let thread = Thread { [weak self] in self?.runLoop(generation: current) }
         thread.name = "translator.ipc"
         thread.qualityOfService = .userInitiated
-        lock.lock()
         reader = thread
-        lock.unlock()
         thread.start()
     }
 
     func stop() {
         lock.lock()
+        restartRequested = false
         stopping = true
+        if handshakeFD >= 0 { Darwin.shutdown(handshakeFD, SHUT_RDWR) }
         if fd >= 0 { Darwin.shutdown(fd, SHUT_RDWR) }
         fd = -1
+        let handlers = pending
+        pending.removeAll()
+        lock.broadcast()
         lock.unlock()
-        failAllPending(IPCError(code: "disconnected", message: "Client stopped."))
+        for finish in handlers.values {
+            finish(.failure(IPCError(code: "disconnected", message: "Client stopped.")))
+        }
     }
 
     var isConnected: Bool {
@@ -112,30 +125,50 @@ final class IPCClient: @unchecked Sendable {
                 continuation.resume(with: result)
             }
             lock.lock()
-            let socket = fd
-            if socket < 0 {
+            if fd < 0 {
                 lock.unlock()
                 finish(.failure(IPCError(code: "disconnected", message: "Backend is not connected.")))
                 return
             }
             pending[key] = finish
-            let written = Self.writeAll(socket, frame)
-            let failed = written ? nil : pending.removeValue(forKey: key)
-            if !written { Darwin.shutdown(socket, SHUT_RDWR) }
+            writer.async { [weak self] in self?.write(frame, key: key) }
             lock.unlock()
-            if !written {
-                failed?(.failure(IPCError(code: "write_failed", message: "Failed to write to backend.")))
-                return
-            }
             // Timeout guard so a wedged backend cannot leak continuations.
-            DispatchQueue.global().asyncAfter(deadline: .now() + Self.requestTimeout) { [weak self] in
+            DispatchQueue.global().asyncAfter(deadline: .now() + requestTimeout) { [weak self] in
                 guard let self else { return }
                 self.lock.lock()
                 let handler = self.pending.removeValue(forKey: key)
+                if handler != nil, let write = self.activeWrite, write.key == key {
+                    Darwin.shutdown(write.socket, SHUT_RDWR)
+                }
                 self.lock.unlock()
                 handler?(.failure(IPCError(code: "timeout", message: "\(method) timed out.")))
             }
         }
+    }
+
+    private func write(_ frame: Data, key: String) {
+        lock.lock()
+        // A stopped/disconnected/timed-out request cannot be sent on a new socket.
+        guard pending[key] != nil, fd >= 0 else { lock.unlock(); return }
+        let socket = fcntl(fd, F_DUPFD_CLOEXEC, 0)
+        if socket >= 0 { activeWrite = (key, socket) }
+        lock.unlock()
+        if socket >= 0 {
+            let sent = Self.writeAll(socket, frame)
+            lock.lock()
+            activeWrite = nil
+            // A partial frame cannot be retried on this stream. This duplicate
+            // continues to identify the original connection after a reconnect.
+            if !sent { Darwin.shutdown(socket, SHUT_RDWR) }
+            lock.unlock()
+            Darwin.close(socket)
+            if sent { return }
+        }
+        lock.lock()
+        let failed = pending.removeValue(forKey: key)
+        lock.unlock()
+        failed?(.failure(IPCError(code: "write_failed", message: "Failed to write to backend.")))
     }
 
     private func nextRequestId() -> Int {
@@ -148,12 +181,22 @@ final class IPCClient: @unchecked Sendable {
 
     // MARK: - Socket thread
 
-    private func runLoop() {
+    private func runLoop(generation: UInt64) {
+        var lastState: ConnectionState = .idle
+        func publish(_ state: ConnectionState) {
+            guard state != lastState else { return }
+            lastState = state
+            guard let handler = onStateChange else { return }
+            DispatchQueue.main.async { [weak self] in
+                if self?.isCurrent(generation) == true { handler(state) }
+            }
+        }
         // A thread that has finished must not leave `reader` set, or `start()` sees a
         // live reader and refuses to revive the client.
         defer {
             lock.lock()
-            if reader === Thread.current { reader = nil }
+            reader = nil
+            if restartRequested { startReaderLocked() }
             lock.unlock()
         }
         var round = 0
@@ -164,39 +207,46 @@ final class IPCClient: @unchecked Sendable {
             round += 1
             let wait = policy.delayBeforeRound(round)
             if wait > 0 {
-                Thread.sleep(forTimeInterval: wait)
-                lock.lock(); let cancelled = stopping; lock.unlock()
-                if cancelled { break }
+                if waitForStop(wait) { break }
             }
 
             var socket: Int32 = -1
             for attempt in 1...policy.burstAttempts {
                 lock.lock(); let cancelled = stopping; lock.unlock()
                 if cancelled { return }
-                state = .connecting(attempt: attempt)
+                publish(.connecting(attempt: attempt))
                 socket = Self.connect(to: socketPath)
                 if socket >= 0 { break }
-                Thread.sleep(forTimeInterval: policy.burstDelay)
+                if waitForStop(policy.burstDelay) { return }
             }
             guard socket >= 0 else {
                 // The backend takes seconds to start, so an expired burst means "not yet",
                 // never "never": keep waiting instead of killing the client for good.
-                state = .failed(policy.waitingMessage(socketPath: socketPath))
+                publish(.failed(policy.waitingMessage(socketPath: socketPath)))
                 if windowSession { return }
                 continue
             }
+            lock.lock()
+            guard !stopping else { lock.unlock(); Darwin.close(socket); return }
+            handshakeFD = socket
+            lock.unlock()
             let validation = Self.validateBackend(socket, windowSession: windowSession)
+            lock.lock()
+            handshakeFD = -1
+            let cancelled = stopping
+            lock.unlock()
+            if cancelled { Darwin.close(socket); return }
             let validated: ValidatedConnection
             switch validation {
             case let .ready(connection): validated = connection
             case .incompatible:
                 Darwin.close(socket)
-                state = .failed(BackendCompatibility.failureMessage)
+                publish(.failed(BackendCompatibility.failureMessage))
                 if windowSession { return }
                 continue
             case .unavailable:
                 Darwin.close(socket)
-                state = .failed(policy.waitingMessage(socketPath: socketPath))
+                publish(.failed(policy.waitingMessage(socketPath: socketPath)))
                 if windowSession { return }
                 continue
             }
@@ -208,12 +258,12 @@ final class IPCClient: @unchecked Sendable {
                 return
             }
             fd = socket
-            framer = validated.framer
             lock.unlock()
-            state = .connected
-            for line in validated.queued { handle(line: line) }
+            publish(.connected)
+            for line in validated.queued { handle(line: line, generation: generation) }
 
-            readUntilClosed(socket)
+            var framer = validated.framer
+            readUntilClosed(socket, framer: &framer, generation: generation)
 
             lock.lock()
             let wasStopping = stopping
@@ -221,14 +271,24 @@ final class IPCClient: @unchecked Sendable {
             lock.unlock()
             Darwin.close(socket)
             failAllPending(IPCError(code: "disconnected", message: "Backend connection closed."))
-            emit(IPCEvent(name: IPCEventName.disconnected, payload: Data("{}".utf8)))
+            emit(IPCEvent(name: IPCEventName.disconnected, payload: Data("{}".utf8)), generation: generation)
             if wasStopping || windowSession { return }
-            state = .idle
-            Thread.sleep(forTimeInterval: policy.burstDelay)
+            publish(.idle)
+            if waitForStop(policy.burstDelay) { return }
         }
     }
 
-    private func readUntilClosed(_ socket: Int32) {
+    private func waitForStop(_ delay: TimeInterval) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let deadline = Date().addingTimeInterval(delay)
+        while !stopping && Date() < deadline {
+            _ = lock.wait(until: deadline)
+        }
+        return stopping
+    }
+
+    private func readUntilClosed(_ socket: Int32, framer: inout LineFramer, generation: UInt64) {
         var chunk = [UInt8](repeating: 0, count: 16 * 1024)
         while true {
             let count = chunk.withUnsafeMutableBytes { buffer in
@@ -236,10 +296,8 @@ final class IPCClient: @unchecked Sendable {
             }
             if count > 0 {
                 let data = Data(chunk[0..<count])
-                lock.lock()
                 let lines = framer.append(data)
-                lock.unlock()
-                for line in lines { handle(line: line) }
+                for line in lines { handle(line: line, generation: generation) }
                 continue
             }
             if count == 0 { return }               // peer closed
@@ -248,7 +306,7 @@ final class IPCClient: @unchecked Sendable {
         }
     }
 
-    private func handle(line: Data) {
+    private func handle(line: Data, generation: UInt64) {
         guard let incoming = try? IPCFraming.parse(line: line) else { return }
         switch incoming {
         case let .response(response):
@@ -262,13 +320,21 @@ final class IPCClient: @unchecked Sendable {
                 handler(.failure(response.error ?? IPCError(code: "internal", message: "Request failed.")))
             }
         case let .event(event):
-            emit(event)
+            emit(event, generation: generation)
         }
     }
 
-    private func emit(_ event: IPCEvent) {
+    private func isCurrent(_ expected: UInt64) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !stopping && generation == expected
+    }
+
+    private func emit(_ event: IPCEvent, generation: UInt64) {
         guard let handler = onEvent else { return }
-        DispatchQueue.main.async { handler(event) }
+        DispatchQueue.main.async { [weak self] in
+            if self?.isCurrent(generation) == true { handler(event) }
+        }
     }
 
     private func failAllPending(_ error: Error) {

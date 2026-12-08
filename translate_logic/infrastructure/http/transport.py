@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import time
 from typing import Awaitable, Callable
 from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit
@@ -21,6 +22,12 @@ _NOISE_QUERY_KEYS = frozenset({"client", "v", "version"})
 _GOOGLE_NOISE_QUERY_KEYS = frozenset({"attempt"})
 
 AsyncFetcher = Callable[[str], Awaitable[str]]
+
+
+@dataclass(slots=True)
+class _SharedFetch:
+    task: asyncio.Task[str]
+    waiters: int = 0
 
 
 class FetchError(Exception):
@@ -118,7 +125,7 @@ def build_async_fetcher(
             ttl_seconds=failure_backoff_seconds,
             max_entries=MAX_FAILURE_BACKOFF_ENTRIES,
         )
-    in_flight: dict[str, asyncio.Task[str]] = {}
+    in_flight: dict[str, _SharedFetch] = {}
 
     async def fetch(url: str) -> str:
         key = normalize_url_cache_key(url)
@@ -137,10 +144,6 @@ def build_async_fetcher(
                 if stale is not None:
                     return stale
             raise FetchError(f"Failed to fetch {url}")
-
-        existing = in_flight.get(key)
-        if existing is not None:
-            return await existing
 
         async def _fetch_and_store() -> str:
             effective_timeout = _resolve_timeout(
@@ -166,14 +169,20 @@ def build_async_fetcher(
                 cache.set_success(key, payload, _detect_provider(url))
             return payload
 
-        task = asyncio.create_task(_fetch_and_store())
-        in_flight[key] = task
+        shared = in_flight.get(key)
+        if shared is None:
+            shared = _SharedFetch(asyncio.create_task(_fetch_and_store()))
+            in_flight[key] = shared
+        shared.waiters += 1
         try:
-            return await task
+            return await asyncio.shield(shared.task)
         finally:
-            current = in_flight.get(key)
-            if current is task:
+            shared.waiters -= 1
+            if shared.waiters == 0:
                 del in_flight[key]
+                if not shared.task.done():
+                    shared.task.cancel()
+                    await asyncio.gather(shared.task, return_exceptions=True)
 
     return fetch
 

@@ -10,12 +10,17 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, field
 from enum import StrEnum
+import errno
 import hashlib
 import json
 import logging
+from os import stat_result
 from pathlib import Path
+from stat import S_ISREG
+from threading import Event
 from typing import Final, cast
 
 import aiohttp
@@ -128,12 +133,49 @@ def load_assets(lock_path: Path) -> tuple[Asset, ...]:
     return tuple(sorted(resolved, key=lambda item: item.name))
 
 
-def digest_of(path: Path) -> str:
+def digest_of(path: Path, stop: Event | None = None) -> str:
     hasher = hashlib.sha256()
     with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(_HASH_CHUNK_BYTES), b""):
+            if stop is not None and stop.is_set():
+                raise InterruptedError("Checksum cancelled")
             hasher.update(chunk)
     return hasher.hexdigest()
+
+
+@dataclass(slots=True)
+class _IntegrityCheck:
+    """Reuse a digest only while this operation still sees the same file."""
+
+    stop: Event = field(default_factory=Event)
+    verified: dict[Asset, tuple[int, ...]] = field(default_factory=dict)
+
+    @staticmethod
+    def identity(info: stat_result) -> tuple[int, ...]:
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    def matches(self, path: Path, asset: Asset) -> bool:
+        try:
+            info = path.stat()
+            if not S_ISREG(info.st_mode):
+                return False
+            identity = self.identity(info)
+            if self.verified.get(asset) == identity:
+                return True
+            if digest_of(path, self.stop) != asset.sha256:
+                return False
+            if self.identity(path.stat()) != identity:
+                return False
+            self.verified[asset] = identity
+            return True
+        except OSError:
+            return False
 
 
 class DatabaseDownloader:
@@ -151,44 +193,84 @@ class DatabaseDownloader:
         self._target_dir = target_dir
         self._emit = emit
         self._session_factory = session_factory or aiohttp.ClientSession
+        self._preparation: asyncio.Task[tuple[str, ...]] | None = None
+        self._check = _IntegrityCheck()
         self._task: asyncio.Task[None] | None = None
+        self._pending: dict[str, None] = {}
 
     @property
     def is_running(self) -> bool:
-        return self._task is not None and not self._task.done()
+        return (self._preparation is not None and not self._check.stop.is_set()) or (
+            self._task is not None and not self._task.done()
+        )
 
-    def start(self) -> tuple[str, ...]:
-        """Begin fetching whatever is missing; return the names it will touch."""
+    async def start(self) -> tuple[str, ...]:
+        """Join an existing operation, including an in-flight integrity check."""
+        if self._check.stop.is_set():
+            await self.wait()
+        if self._preparation is None:
+            if self.is_running:
+                return tuple(self._pending)
+            self._check = _IntegrityCheck()
+            self._preparation = asyncio.create_task(self._prepare(self._check))
+        # A requester closing its socket does not cancel the user's download.
+        return await asyncio.shield(self._preparation)
+
+    def _inspect(
+        self, check: _IntegrityCheck
+    ) -> tuple[tuple[Asset, ...], tuple[str, ...]]:
         assets = load_assets(self._lock_path)
-        missing = tuple(asset.name for asset in assets if not self._is_present(asset))
-        if self.is_running or not missing:
+        missing = tuple(
+            asset.name
+            for asset in assets
+            if not check.stop.is_set()
+            and not check.matches(self._target_dir / asset.name, asset)
+        )
+        return assets, missing
+
+    async def _prepare(self, check: _IntegrityCheck) -> tuple[str, ...]:
+        try:
+            assets, missing = await asyncio.to_thread(self._inspect, check)
+            if check.stop.is_set():
+                return ()
+            if missing:
+                self._pending = dict.fromkeys(missing)
+                self._task = asyncio.create_task(self._run(assets))
             return missing
-        self._task = asyncio.create_task(self._run(assets))
-        return missing
+        finally:
+            self._preparation = None
 
     def cancel(self) -> bool:
+        if self._preparation is not None:
+            # The worker owns only a read. Its late result cannot start a transfer.
+            if self._check.stop.is_set():
+                return False
+            self._check.stop.set()
+            self._emit(Progress("", DownloadState.CANCELLED, 0, 0, None))
+            return True
         if not self.is_running or self._task is None:
             return False
+        self._check.stop.set()
+        if self._task.cancelling():
+            return True
         self._task.cancel()
+        # The task may still be queued and never enter its coroutine.
+        self._emit(Progress("", DownloadState.CANCELLED, 0, 0, None))
         return True
 
     async def wait(self) -> None:
+        if self._preparation is not None:
+            # start() delivers manifest errors. Cleanup still has to drain the owner.
+            with suppress(LockError):
+                await asyncio.shield(self._preparation)
         task = self._task
         if task is None:
             return
         try:
-            await task
+            await asyncio.shield(task)
         except asyncio.CancelledError:
-            pass
-
-    def _is_present(self, asset: Asset) -> bool:
-        target = self._target_dir / asset.name
-        if not target.is_file():
-            return False
-        try:
-            return digest_of(target) == asset.sha256
-        except OSError:
-            return False
+            if not task.cancelled():
+                raise
 
     async def _run(self, assets: Sequence[Asset]) -> None:
         try:
@@ -200,16 +282,20 @@ class DatabaseDownloader:
             async with self._session_factory() as session:
                 for asset in assets:
                     await self._fetch_one(session, asset)
-        except asyncio.CancelledError:
-            self._emit(Progress("", DownloadState.CANCELLED, 0, 0, None))
-            raise
         except Exception as exc:  # a broken connection must not kill the daemon
             _LOGGER.exception("database download failed")
             self._emit(Progress("", DownloadState.FAILED, 0, 0, str(exc)))
 
     async def _fetch_one(self, session: aiohttp.ClientSession, asset: Asset) -> None:
         target = self._target_dir / asset.name
-        if self._is_present(asset):
+        # Remember the file we intend to repair. A different installer may
+        # finish a new copy while this transfer is running.
+        try:
+            original = self._check.identity(target.stat())
+        except FileNotFoundError:
+            original = None
+        if await asyncio.to_thread(self._check.matches, target, asset):
+            self._pending.pop(asset.name, None)
             self._emit(Progress(asset.name, DownloadState.PRESENT, 0, 0, None))
             return
         partial = target.with_suffix(target.suffix + ".part")
@@ -249,7 +335,16 @@ class DatabaseDownloader:
                     )
                     with partial.open(mode) as handle:
                         async for chunk in response.content.iter_chunked(_CHUNK_BYTES):
-                            handle.write(chunk)
+                            # Finish the in-flight write before closing the file on
+                            # cancellation. A retry resumes precisely at that boundary.
+                            writing = asyncio.create_task(
+                                asyncio.to_thread(handle.write, chunk)
+                            )
+                            try:
+                                await asyncio.shield(writing)
+                            except asyncio.CancelledError:
+                                await writing
+                                raise
                             received += len(chunk)
                             now = loop.time()
                             if now - last_emit >= _PROGRESS_MIN_INTERVAL_S:
@@ -275,9 +370,7 @@ class DatabaseDownloader:
             Progress(asset.name, DownloadState.VERIFYING, received, received, None)
         )
         try:
-            actual = await asyncio.get_running_loop().run_in_executor(
-                None, digest_of, partial
-            )
+            actual = await asyncio.to_thread(digest_of, partial, self._check.stop)
         except OSError as exc:
             self._emit(
                 Progress(asset.name, DownloadState.FAILED, received, 0, str(exc))
@@ -296,5 +389,30 @@ class DatabaseDownloader:
                 )
             )
             return
-        partial.replace(target)
+        try:
+            # Linking creates a complete target atomically and never clobbers a
+            # concurrent installation. We only replace a file we saw was invalid.
+            target.hardlink_to(partial)
+        except FileExistsError:
+            if original is not None and self._check.identity(target.stat()) == original:
+                partial.replace(target)
+            elif await asyncio.to_thread(self._check.matches, target, asset):
+                partial.unlink()
+            else:
+                raise OSError(
+                    "Database changed during download. Retry to verify the new file."
+                )
+        except OSError as exc:
+            # Some external volumes do not support hard links. Keep the existing
+            # atomic rename installation path when the target is uncontested.
+            if exc.errno not in (errno.ENOTSUP, errno.EPERM, errno.ENOSYS):
+                raise
+            if target.exists() and self._check.identity(target.stat()) != original:
+                raise OSError(
+                    "Database changed during download. Retry to verify the new file."
+                ) from exc
+            partial.replace(target)
+        else:
+            partial.unlink()
+        self._pending.pop(asset.name, None)
         self._emit(Progress(asset.name, DownloadState.DONE, received, received, None))

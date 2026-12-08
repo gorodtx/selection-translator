@@ -26,6 +26,26 @@ import Testing
         #expect(framer.pendingBytes == 0)
     }
 
+    @Test func framesSlicedChunksWithEmptyLinesAndSplitCRLF() {
+        var framer = LineFramer()
+        let input = Data("discardone\r".utf8).dropFirst(7)
+        #expect(framer.append(input).isEmpty)
+        #expect(framer.append(Data()).isEmpty)
+        let rest = Data("x\n\n二\ntail".utf8).dropFirst()
+        #expect(framer.append(rest).map { String(decoding: $0, as: UTF8.self) } == ["one", "", "二"])
+        #expect(framer.pendingBytes == 4)
+    }
+
+    @Test func limitAppliesToTheRemainingPartialFrame() {
+        var framer = LineFramer()
+        let full = Data(repeating: 65, count: LineFramer.maxLineBytes)
+        #expect(framer.append(full).isEmpty)
+        #expect(framer.pendingBytes == full.count)
+        #expect(framer.append(Data([66, 10])).first?.count == full.count + 1)
+        #expect(framer.append(full + Data([66])).isEmpty)
+        #expect(framer.append(Data("next\n".utf8)) == [Data("next".utf8)])
+    }
+
     @Test func parsesSuccessResponse() throws {
         let line = Data(#"{"id":"7","ok":true,"result":{"text":"hi"}}"#.utf8)
         guard case let .response(response) = try IPCFraming.parse(line: line) else {

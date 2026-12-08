@@ -95,7 +95,7 @@ struct TranslationPopupView: View {
     private var query: String { state.originalText.trimmingCharacters(in: .whitespacesAndNewlines) }
     private var isSentence: Bool { PopupLayout.isSentence(query) }
 
-    private var hasResult: Bool { PopupContent.hasResult(state) }
+    private var hasResult: Bool { !model.popupResult.isEmpty }
     private var showsFooter: Bool { !announcing && hasResult }
 
     /// A finished lookup that found nothing (as opposed to an announcement, which has no query).
@@ -159,7 +159,7 @@ struct TranslationPopupView: View {
         } else if hasResult, chrome.isCompact {
             compactContent
         } else if hasResult, chrome.revealProgress != nil {
-            resultContent(PopupResult(state))
+            resultContent(model.popupResult)
                 .mask { revealDetailMask(progress: progress) }
                 .overlay(alignment: .top) {
                     compactContent
@@ -168,7 +168,7 @@ struct TranslationPopupView: View {
                         .accessibilityHidden(true)
                 }
         } else if hasResult {
-            resultContent(PopupResult(state))
+            resultContent(model.popupResult)
         } else if isNoResult {
             if let error = model.lastError {
                 // A fault, not an empty result: it carries its status symbol, as the
@@ -205,7 +205,7 @@ struct TranslationPopupView: View {
     }
 
     private var compactContent: some View {
-        let preview = CompactTranslation(state)
+        let preview = CompactTranslation(result: model.popupResult)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
                 translationLines(preview.translations, sentence: isSentence)
@@ -365,7 +365,7 @@ enum PopupFooter {
     /// Empty until there is a result: the footer shows only then.
     static func rows(for model: TranslationModel, compact: Bool = false) -> [FooterRowState] {
         let state = model.state
-        let result = PopupResult(state)
+        let result = model.popupResult
         guard !result.isEmpty else { return [] }
         var rows = [
             FooterRowState(

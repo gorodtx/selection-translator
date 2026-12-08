@@ -144,6 +144,59 @@ def test_http_rate_limit_and_server_failure_keep_outage_backoff(status: int) -> 
     assert len(requests) == 1, "repeat calls must not hammer an unavailable server"
 
 
+@pytest.mark.parametrize("departing", [0, 1])
+def test_shared_fetch_survives_either_waiter_leaving(
+    monkeypatch: pytest.MonkeyPatch, departing: int
+) -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+        calls = 0
+
+        async def delayed(
+            url: str, session: aiohttp.ClientSession, timeout: float
+        ) -> str:
+            nonlocal calls
+            calls += 1
+            started.set()
+            try:
+                await release.wait()
+                return "dictionary entry"
+            finally:
+                finished.set()
+
+        monkeypatch.setattr(
+            "translate_logic.infrastructure.http.transport.fetch_text_async", delayed
+        )
+        async with aiohttp.ClientSession() as session:
+            fetch = build_async_fetcher(session)
+            url = "https://example.test/entry"
+            first = asyncio.create_task(fetch(url))
+            await started.wait()
+            second = asyncio.create_task(fetch(url))
+            await asyncio.sleep(0)
+            leaving, staying = (first, second) if departing == 0 else (second, first)
+            leaving.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await leaving
+            assert not finished.is_set()
+            release.set()
+            assert await staying == "dictionary entry" and calls == 1
+
+            started.clear()
+            release.clear()
+            finished.clear()
+            sole = asyncio.create_task(fetch(url))
+            await started.wait()
+            sole.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await sole
+            assert finished.is_set() and calls == 2
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("status", [403, 429, 503])
 def test_cambridge_refused_or_unavailable_is_not_a_no_match(status: int) -> None:
     async def rejected(url: str) -> str:

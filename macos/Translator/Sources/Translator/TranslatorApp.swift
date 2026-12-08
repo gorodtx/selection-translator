@@ -380,15 +380,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func translateSelection() {
-        translateSelection(capture: SelectionCapture.currentSelection)
+        let pointer = NSEvent.mouseLocation
+        let source = SelectionCapture.source
+        Task {
+            do {
+                let text = try await SelectionCapture.currentSelection(from: source)
+                translateSelection(text: text, at: pointer)
+            } catch is CancellationError {
+                // Source focus moved before the Accessibility query completed.
+            } catch {
+                announce(model.message(for: error), level: .warning, at: pointer)
+            }
+        }
     }
 
     /// The hot key's work, with the capture passed in so the snapshot probes can press
     /// the key without reading (or copying from) the user's real selection.
     ///
     /// Capture before a new panel takes focus from the source window.
-    private func translateSelection(capture: () -> String?, refreshTrust: Bool = true, at pointer: CGPoint? = nil) {
-        let text = capture()
+    private func translateSelection(text: String?, refreshTrust: Bool = true, at pointer: CGPoint? = nil) {
         if refreshTrust { model.refreshAccessibilityTrust() }
         if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             present(text: text, at: pointer)
@@ -424,7 +434,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard self.pendingCompactLookup === lookup else { return }
                 self.pendingCompactLookup = nil
                 self.showPopup(lookup, at: pointer, compact: true)
-                self.model.speak(PopupSpeech.summary(for: lookup.state, error: nil))
+                self.model.speak(PopupSpeech.summary(for: lookup.state, error: nil, result: lookup.popupResult))
             } catch {
                 guard self.pendingCompactLookup === lookup else { return }
                 self.cancelCompactReopen()
@@ -552,7 +562,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         translationOrder.removeAll { $0 == id }
         let state = panel.model.state
         if id > (lastSuccessfulTranslation?.windowID ?? 0),
-           !state.loading, panel.model.lastError == nil, PopupContent.hasResult(state), let entryID = state.entryId {
+           !state.loading, panel.model.lastError == nil, !panel.model.popupResult.isEmpty, let entryID = state.entryId {
             lastSuccessfulTranslation = (id, entryID)
         }
         close(id: ankiWindowID(for: id))
@@ -914,7 +924,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Press the hot key with `capture` standing in for the selection: the probes must
     /// neither read the user's selection nor post ⌘C into the user's apps.
     func snapshotHotKeyPress(capture: () -> String?) {
-        translateSelection(capture: capture, refreshTrust: false, at: snapshotPointer)
+        translateSelection(text: capture(), refreshTrust: false, at: snapshotPointer)
     }
     func snapshotStartScreenCapture(_ frame: ScreenCaptureFrame, text: ScreenCaptureText) {
         screenCapture.showFixture(frame, text: text)

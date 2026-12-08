@@ -15,7 +15,19 @@ final class TranslationModel {
     private var pendingNotice: NotificationEvent?
     private var bannerDismissTask: Task<Void, Never>?
 
-    var state = ViewState()
+    @ObservationIgnored private var cachedResult: PopupResult?
+    var state = ViewState() {
+        didSet { cachedResult = nil }
+    }
+
+    /// Layout, footer navigation and compact reveal share the current lookup's formatting.
+    var popupResult: PopupResult {
+        let current = state  // Register the observation even when the cached value is used.
+        if let cachedResult { return cachedResult }
+        let result = PopupResult(current)
+        cachedResult = result
+        return result
+    }
     private(set) var activeRequestId = 0
     var lastError: String?
     var lastErrorLevel: NotificationLevel = .error
@@ -146,7 +158,7 @@ final class TranslationModel {
         guard wasLoading, !state.loading, !state.originalText.isEmpty else { return }
         app.translationSettled()
         if let lastError, banner?.text == lastError { return }
-        app.speak(PopupSpeech.summary(for: state, error: lastError))
+        app.speak(PopupSpeech.summary(for: state, error: lastError, result: popupResult))
     }
 
     func show(banner text: String, level: NotificationLevel) {

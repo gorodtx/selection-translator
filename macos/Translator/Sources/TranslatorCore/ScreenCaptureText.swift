@@ -8,15 +8,18 @@ public struct ScreenCaptureText: Sendable {
         public let line: Int
         public let isTranslatable: Bool
         fileprivate let containsLatin: Bool
+        private static let latin = try! NSRegularExpression(pattern: #"\p{Latin}"#)
+        private static let otherLetter = try! NSRegularExpression(pattern: #"(?!\p{Latin})\p{L}"#)
 
         public init(text: String, bounds: CGRect, line: Int) {
             self.text = text
             self.bounds = bounds
             self.line = line
-            let containsLatin = text.range(of: #"\p{Latin}"#, options: .regularExpression) != nil
+            let range = NSRange(location: 0, length: text.utf16.count)
+            let containsLatin = Self.latin.rangeOfFirstMatch(in: text, range: range).location != NSNotFound
             self.containsLatin = containsLatin
             isTranslatable = containsLatin
-                && text.range(of: #"(?!\p{Latin})\p{L}"#, options: .regularExpression) == nil
+                && Self.otherLetter.rangeOfFirstMatch(in: text, range: range).location == NSNotFound
         }
     }
 

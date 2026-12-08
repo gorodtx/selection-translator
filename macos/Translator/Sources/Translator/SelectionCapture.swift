@@ -52,19 +52,45 @@ enum SelectionCapture {
         NSWorkspace.shared.open(url)
     }
 
-    /// Current selection, or nil when nothing is selected or permission is missing.
-    static func currentSelection() -> String? {
-        if let window = NSApp.keyWindow, window.isKeyWindow {
-            // A nonactivating translation panel can own keyboard focus while another
-            // app is still frontmost. Its responder must have the first opportunity.
-            return localSelection(in: window)
-        }
-        if let text = accessibilitySelection(), !text.isEmpty { return text }
-        guard isTrusted else { return nil }
-        return copyViaKeystroke()
+    enum Source {
+        case local(NSWindow)
+        case external(pid_t?)
     }
 
-    static func localSelection(in window: NSWindow) -> String? {
+    /// Pin the source during the hot-key callback, before the task can suspend.
+    static var source: Source {
+        if let window = NSApp.keyWindow, window.isKeyWindow { return .local(window) }
+        return .external(NSWorkspace.shared.frontmostApplication?.processIdentifier)
+    }
+
+    static func currentSelection(from source: Source) async throws -> String? {
+        try Task.checkCancellation()
+        guard !copying else { throw CancellationError() }
+        switch source {
+        case let .local(window):
+            guard window.isKeyWindow else { throw CancellationError() }
+            let text = await localSelection(in: window, valid: { window.isKeyWindow })
+            guard window.isKeyWindow else { throw CancellationError() }
+            try Task.checkCancellation()
+            return text
+        case let .external(pid):
+            guard let pid, isTrusted else { return nil }
+            let text = await accessibilitySelection(from: pid)
+            // Focus can change while a source is answering AX or supplying pasteboard data.
+            func stillFocused() -> Bool {
+                NSWorkspace.shared.frontmostApplication?.processIdentifier == pid && NSApp.keyWindow?.isKeyWindow != true
+            }
+            try Task.checkCancellation()
+            guard stillFocused(), !copying else { throw CancellationError() }
+            if let text { return text }
+            let copied = await captureCopy(valid: stillFocused) { sendCommandC() }
+            try Task.checkCancellation()
+            guard stillFocused() else { throw CancellationError() }
+            return copied
+        }
+    }
+
+    static func localSelection(in window: NSWindow, valid: () -> Bool = { true }) async -> String? {
         guard let responder = window.firstResponder else { return nil }
         if let view = responder as? NSTextView {
             let text = view.string as NSString
@@ -76,19 +102,21 @@ enum SelectionCapture {
         }
         // SwiftUI selectable text and List copy use the responder chain. They don't
         // require Accessibility or a synthetic event when the window belongs to us.
-        return captureCopy { responder.tryToPerform(#selector(NSText.copy(_:)), with: window) }
+        return await captureCopy(valid: valid) { responder.tryToPerform(#selector(NSText.copy(_:)), with: window) }
     }
 
     // MARK: - Accessibility
 
-    static func accessibilitySelection() -> String? {
-        guard isTrusted else { return nil }
+    @concurrent
+    nonisolated private static func accessibilitySelection(from pid: pid_t) async -> String? {
         let system = AXUIElementCreateSystemWide()
         var focused: CFTypeRef?
         guard AXUIElementCopyAttributeValue(system, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
               let element = focused, CFGetTypeID(element) == AXUIElementGetTypeID()
         else { return nil }
         let focusedElement = unsafeDowncast(element as AnyObject, to: AXUIElement.self)
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(focusedElement, &owner) == .success, owner == pid else { return nil }
         var selected: CFTypeRef?
         guard AXUIElementCopyAttributeValue(focusedElement, kAXSelectedTextAttribute as CFString, &selected) == .success,
               let value = selected as? String
@@ -99,34 +127,30 @@ enum SelectionCapture {
 
     // MARK: - Pasteboard fallback
 
-    /// Sends ⌘C, waits for the pasteboard to change, and restores the previous contents.
-    static func copyViaKeystroke() -> String? {
-        captureCopy(sendCommandC)
-    }
-
     private static var copying = false
 
-    private static func captureCopy(_ copy: () -> Bool) -> String? {
-        guard !copying else { return nil }
+    static func captureCopy(on pasteboard: NSPasteboard = .general, valid: () -> Bool = { true },
+                            _ copy: () -> Bool) async -> String? {
+        guard !copying, !Task.isCancelled, valid() else { return nil }
         copying = true
         defer { copying = false }
-        let pasteboard = NSPasteboard.general
-        let saved = snapshot(pasteboard)
         let before = pasteboard.changeCount
-
-        guard copy() else { return nil }
+        let saved = snapshot(pasteboard)
+        guard !Task.isCancelled, valid(), pasteboard.changeCount == before, copy() else { return nil }
 
         var captured: String?
-        let deadline = Date().addingTimeInterval(copySettleTimeout)
-        while Date() < deadline {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(copySettleTimeout))
+        while !Task.isCancelled && valid() {
             let copied = pasteboard.changeCount
             if copied != before {
                 captured = pasteboard.string(forType: .string)?
                     .trimmingCharacters(in: .whitespacesAndNewlines)
-                if pasteboard.changeCount == copied { restore(saved, to: pasteboard) }
+                guard !Task.isCancelled, valid(), pasteboard.changeCount == copied else { return nil }
+                restore(saved, to: pasteboard)
                 break
             }
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.01))
+            guard ContinuousClock.now < deadline else { break }
+            try? await Task.sleep(for: .milliseconds(10))
         }
         guard let captured, !captured.isEmpty else { return nil }
         return captured

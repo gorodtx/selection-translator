@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Coroutine, Sequence
 import hashlib
 import json
+import threading
 from pathlib import Path
 from typing import cast
 
 import pytest
 
 from desktop_app.platform.macos.db_download import (
+    Asset,
     DatabaseDownloader,
     DownloadState,
     LockError,
@@ -118,7 +121,7 @@ def test_a_file_that_already_matches_is_not_fetched_again(tmp_path: Path) -> Non
     )
 
     async def scenario() -> tuple[str, ...]:
-        pending = downloader.start()
+        pending = await downloader.start()
         await downloader.wait()
         return pending
 
@@ -140,7 +143,7 @@ def test_a_missing_file_is_downloaded_and_verified(tmp_path: Path) -> None:
     )
 
     async def scenario() -> None:
-        assert downloader.start() == ("primary.sqlite3",)
+        assert await downloader.start() == ("primary.sqlite3",)
         await downloader.wait()
 
     asyncio.run(scenario())
@@ -166,7 +169,7 @@ def test_a_wrong_checksum_leaves_no_file_behind(tmp_path: Path) -> None:
     )
 
     async def scenario() -> None:
-        downloader.start()
+        await downloader.start()
         await downloader.wait()
 
     asyncio.run(scenario())
@@ -188,7 +191,7 @@ def test_an_http_error_is_reported_not_raised(tmp_path: Path) -> None:
     )
 
     async def scenario() -> None:
-        downloader.start()
+        await downloader.start()
         await downloader.wait()
 
     asyncio.run(scenario())
@@ -218,9 +221,9 @@ def test_a_second_request_joins_the_one_in_flight(tmp_path: Path) -> None:
     )
 
     async def scenario() -> tuple[bool, bool]:
-        downloader.start()
+        await downloader.start()
         first = downloader.is_running
-        downloader.start()  # must not spawn a second task
+        await downloader.start()  # must not spawn a second task
         second = downloader.is_running
         await downloader.wait()
         return first, second
@@ -231,7 +234,162 @@ def test_a_second_request_joins_the_one_in_flight(tmp_path: Path) -> None:
     assert not downloader.is_running
 
 
+@pytest.mark.parametrize("cancel", [True, False])
+def test_slow_integrity_check_leaves_ipc_free_and_is_shared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cancel: bool
+) -> None:
+    store = tmp_path / "db"
+    store.mkdir()
+    (store / "primary.sqlite3").write_bytes(b"existing")
+    started = threading.Event()
+    finish = threading.Event()
+    events: list[Progress] = []
+    calls: list[Path] = []
+
+    def checksum(path: Path, stop: threading.Event) -> str:
+        calls.append(path)
+        started.set()
+        assert finish.wait(3)
+        return "match"
+
+    monkeypatch.setattr("desktop_app.platform.macos.db_download.digest_of", checksum)
+    downloader = DatabaseDownloader(
+        lock_path=_lock(tmp_path, {"primary.sqlite3": "match"}),
+        target_dir=store,
+        emit=events.append,
+    )
+
+    async def scenario() -> None:
+        first = asyncio.create_task(downloader.start())
+        try:
+            assert await asyncio.to_thread(started.wait, 2)
+            second = asyncio.create_task(downloader.start())
+            await asyncio.sleep(0)
+            assert downloader.is_running and not first.done() and not second.done()
+            # Losing one IPC requester must not cancel the shared operation.
+            first.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await first
+            if cancel:
+                assert downloader.cancel()
+                assert not downloader.is_running
+        finally:
+            finish.set()
+        assert await second == ()
+        await downloader.wait()
+
+    asyncio.run(scenario())
+    assert calls == [store / "primary.sqlite3"]
+    assert [event.state for event in events] == (
+        [DownloadState.CANCELLED] if cancel else []
+    )
+
+
 # --- a session stand-in, so no test touches the network ------------------------
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_existing_base_reuses_one_digest_until_the_file_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replace: bool
+) -> None:
+    store = tmp_path / "db"
+    store.mkdir()
+    existing = store / "b.sqlite3"
+    existing.write_bytes(b"good")
+    calls: list[Path] = []
+    events: list[Progress] = []
+
+    def checksum(path: Path, stop: threading.Event) -> str:
+        calls.append(path)
+        return digest_of(path, stop)
+
+    def on_progress(event: Progress) -> None:
+        events.append(event)
+        if replace and event.file == "a.sqlite3" and event.state is DownloadState.DONE:
+            existing.write_bytes(b"changed")
+
+    monkeypatch.setattr("desktop_app.platform.macos.db_download.digest_of", checksum)
+    bodies = {"a.sqlite3": b"new", existing.name: b"good"}
+    downloader = DatabaseDownloader(
+        lock_path=_lock(
+            tmp_path,
+            {name: hashlib.sha256(body).hexdigest() for name, body in bodies.items()},
+        ),
+        target_dir=store,
+        emit=on_progress,
+        session_factory=lambda: cast("object", _FakeSession(bodies)),  # type: ignore[arg-type]
+    )
+
+    async def scenario() -> None:
+        assert await downloader.start() == ("a.sqlite3",)
+        await downloader.wait()
+
+    asyncio.run(scenario())
+    assert existing.read_bytes() == b"good"
+    assert calls.count(existing) == (2 if replace else 1)
+    assert events[-1].state is (
+        DownloadState.DONE if replace else DownloadState.PRESENT
+    )
+
+
+def test_matching_install_during_transfer_keeps_its_inode(tmp_path: Path) -> None:
+    name = "test.sqlite3"
+    body = b"example"
+    target = tmp_path / "store" / name
+    installed: list[int] = []
+
+    def competing_install(event: Progress) -> None:
+        if event.state is DownloadState.VERIFYING:
+            target.write_bytes(body)
+            installed.append(target.stat().st_ino)
+
+    downloader = DatabaseDownloader(
+        lock_path=_lock(tmp_path, {name: hashlib.sha256(body).hexdigest()}),
+        target_dir=target.parent,
+        emit=competing_install,
+        session_factory=lambda: cast("object", _FakeSession({name: body})),  # type: ignore[arg-type]
+    )
+
+    async def scenario() -> None:
+        assert await downloader.start() == (name,)
+        await downloader.wait()
+
+    asyncio.run(scenario())
+    assert installed == [target.stat().st_ino]
+    assert (
+        target.read_bytes() == body and not target.with_suffix(".sqlite3.part").exists()
+    )
+
+
+def test_cancel_before_first_transfer_step_reports_once_and_can_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = "test.sqlite3"
+    body = b"example"
+    events: list[Progress] = []
+    downloader = DatabaseDownloader(
+        lock_path=_lock(tmp_path, {name: hashlib.sha256(body).hexdigest()}),
+        target_dir=tmp_path / "store",
+        emit=events.append,
+        session_factory=lambda: cast("object", _FakeSession({name: body})),  # type: ignore[arg-type]
+    )
+    transfer = downloader._run
+
+    def cancel_before_run(assets: Sequence[Asset]) -> Coroutine[object, object, None]:
+        asyncio.get_running_loop().call_soon(downloader.cancel)
+        return transfer(assets)
+
+    async def scenario() -> None:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(downloader, "_run", cancel_before_run)
+            await downloader.start()
+            await downloader.wait()
+        assert [event.state for event in events] == [DownloadState.CANCELLED]
+        assert await downloader.start() == (name,)
+        await downloader.wait()
+        assert events[-1].state is DownloadState.DONE
+
+    asyncio.run(scenario())
 
 
 class _FakeResponse:
