@@ -317,17 +317,24 @@ final class SnapshotRunner {
         let window = delegate.snapshotPopupWindow
         let model = delegate.snapshotModel
         guard delegate.snapshotScreenCaptureTranslationCount == before + 1,
-              model.state.originalText == "care", model.state.loading, model.activeRequestId != 0,
+              model.state.originalText == "care", model.activeRequestId != 0,
               let window else {
-            NSLog("PROBE screen-capture-%@-cancel-in-flight FAIL no pending fixture lookup", appearance)
+            NSLog("PROBE screen-capture-%@-cancel-in-flight FAIL fixture lookup did not open", appearance)
             return
         }
+        let wasPending = model.state.loading
         NSApp.postEvent(Self.key(53, "\u{1B}", in: window), atStart: false)
         await waitUntil(timeout: 2) { delegate.snapshotScreenCaptureTranslationCount == before }
         try? await Task.sleep(for: .milliseconds(850))
         let cancelled = model.isClosed && !window.isVisible && overlay.isVisible
             && delegate.snapshotScreenCaptureTranslationCount == before
-        NSLog("PROBE screen-capture-%@-cancel-in-flight %@", appearance, cancelled ? "PASS" : "FAIL")
+        if wasPending || !cancelled {
+            NSLog("PROBE screen-capture-%@-cancel-in-flight %@", appearance, cancelled ? "PASS" : "FAIL")
+        } else {
+            // A real offline backend can finish before the harness gets a turn.
+            // Still close this window so the following Escape tests start with three.
+            NSLog("PROBE screen-capture-%@-cancel-in-flight SKIP lookup already completed", appearance)
+        }
     }
 
     private static func screenCaptureWindow(_ above: NSWindow, isAbove below: NSWindow) -> Bool {
@@ -1717,9 +1724,14 @@ final class SnapshotRunner {
                 write(window, "history-selected-\(appearance)")
                 // Return on the selection, then a double-click on another row, must each
                 // open that entry in the popup.
-                await probeOpens("history-return-opens", expecting: delegate.model.history[1].text) {
-                    window.makeKey()
+                let entry = delegate.model.history[1]
+                await probeOpens("history-selected-entry", expecting: entry.text) {
+                    delegate.showHistoryEntry(entry.entryId)
+                }
+                await probeOpens("history-return-opens", expecting: entry.text, needsActiveApp: true) {
+                    guard await self.makeKey(window) else { return }
                     window.makeFirstResponder(table)
+                    table.selectRowIndexes([1], byExtendingSelection: false)
                     window.sendEvent(Self.key(36, "\r", in: window))
                 }
                 // Not the newest row: in a default run that is the no-result lookup, and a
@@ -1731,7 +1743,7 @@ final class SnapshotRunner {
                     expecting: delegate.model.history[target].text,
                     needsActiveApp: true
                 ) {
-                    window.makeKey()
+                    guard await self.makeKey(window) else { return }
                     await Self.doubleClick(row: target, of: table, in: window)
                 }
                 table.deselectAll(nil)
@@ -2423,8 +2435,8 @@ final class SnapshotRunner {
             attempt += 1
             delegate.snapshotHidePopup()
             try? await Task.sleep(for: .milliseconds(300))
-            everActive = everActive || NSApp.isActive
             await action()
+            everActive = everActive || NSApp.isActive
             await waitUntil(timeout: 4) {
                 delegate.snapshotPopupWindow?.isVisible == true && delegate.snapshotModel.state.originalText == text
             }
@@ -2729,6 +2741,7 @@ final class SnapshotRunner {
             NSLog("PROBE history-nested-selection SKIP no History rows")
             return
         }
+        defer { table.deselectAll(nil) }
         let row = table.rect(ofRow: 0)
         let topLine = NSPoint(x: row.minX + 24, y: table.isFlipped ? row.minY + 10 : row.maxY - 10)
         Self.click(at: table.convert(topLine, to: nil), count: 2, in: window)
