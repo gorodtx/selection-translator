@@ -334,6 +334,53 @@ def _translate_events(client: _Client) -> list[tuple[str, str]]:
     return events
 
 
+def test_window_handshake_can_translate_while_another_client_reads_database_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from threading import Event as ThreadEvent
+    from desktop_app.platform.macos import daemon
+
+    release = ThreadEvent()
+
+    async def scenario() -> None:
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+
+        def slow_status() -> JsonObject:
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5)
+            return {"definitions": True}
+
+        monkeypatch.setattr(daemon, "db_status", slow_status)
+        async with (
+            _serve() as server,
+            _connect(server) as status,
+            _connect(server) as window,
+        ):
+            request = await status.send("ping")
+            try:
+                async with asyncio.timeout(1):
+                    await started.wait()
+                    response = await window.call(
+                        "ping", window_session=True, identity_only=True
+                    )
+                    identity = protocol.as_json_object(response["result"])
+                    assert identity is not None
+                    assert identity["capabilities"] == {
+                        "history_persistence": True,
+                        "window_session": True,
+                    }
+                    assert "db" not in identity
+                    assert (await window.call("translate", text="bank"))["ok"] is True
+                    assert "final" in window.phases()
+            finally:
+                release.set()
+            result = protocol.as_json_object((await status.receive(request))["result"])
+            assert result is not None and result["db"] == {"definitions": True}
+
+    asyncio.run(scenario())
+
+
 def test_window_sessions_route_reverse_completions_and_history() -> None:
     async def scenario() -> None:
         translator = _DeferredTranslator()
@@ -354,6 +401,10 @@ def test_window_sessions_route_reverse_completions_and_history() -> None:
             assert _translate_events(first) == [("begin", "bank")]
 
             translator.jobs["bank"].set_result(RESULT)
+            # A preview already queued on another thread must not replace a final.
+            translator.partials["bank"](
+                TranslationResult(translation_ru=FieldValue.present("поздний ответ"))
+            )
             first_copy = await first.call("copy_all")
             assert first_copy["ok"] is True
             assert _translate_events(first) == [("begin", "bank"), ("final", "bank")]
@@ -582,11 +633,26 @@ def test_shared_inflight_lookup_finishes_and_is_reused_from_real_result_cache(
         translator = translation_service.TranslationService(runtime, ResultCache())
         reply: Future[TranslationResult] = Future()
         provider_calls: asyncio.Queue[str] = asyncio.Queue()
+        release_preview: Future[None] = Future()
+        preview = TranslationResult(translation_ru=FieldValue.present("первый перевод"))
+
+        async def receive_preview(client: _Client) -> None:
+            async with asyncio.timeout(1):
+                while "partial" not in client.phases():
+                    await client._read()
+            assert client.phases() == ["begin", "partial"]
 
         async def translate(
-            text: str, _source_lang: str, _target_lang: str, **_kwargs: object
+            text: str,
+            _source_lang: str,
+            _target_lang: str,
+            *,
+            on_partial: Callable[[TranslationResult], None],
+            **_kwargs: object,
         ) -> TranslationResult:
             loop.call_soon_threadsafe(provider_calls.put_nowait, text)
+            await asyncio.wrap_future(release_preview)
+            on_partial(preview)
             return await asyncio.wrap_future(reply)
 
         monkeypatch.setattr(translation_service, "translate_async", translate)
@@ -601,6 +667,12 @@ def test_shared_inflight_lookup_finishes_and_is_reused_from_real_result_cache(
                 await first.call("translate", text="café")
                 assert await provider_calls.get() == "café"
                 await second.call("translate", text="café")
+                release_preview.set_result(None)
+                await receive_preview(first)
+                await receive_preview(second)
+                async with _connect(server, window=True) as late:
+                    await late.call("translate", text="café")
+                    await receive_preview(late)
                 await first.close()
                 while server.client_count != 1:
                     await asyncio.sleep(0.01)

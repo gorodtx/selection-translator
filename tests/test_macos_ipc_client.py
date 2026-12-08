@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 import json
+import socket as socket_module
 from pathlib import Path
 import subprocess
 import sys
@@ -34,8 +35,9 @@ import TranslatorCore
     @MainActor static func main() async {
         let arguments = CommandLine.arguments
         let timeoutWrite = arguments.contains("--timeout-write")
+        let timeoutReply = arguments.contains("--timeout-reply")
         let client = IPCClient(socketPath: arguments[1], windowSession: arguments.contains("--window"),
-                               requestTimeout: timeoutWrite ? 0.18 : 30)
+                               requestTimeout: timeoutWrite || timeoutReply ? 0.18 : 30)
         let observed = Observation()
         client.onStateChange = { state in
             if state == .connected { observed.connected = true }
@@ -81,12 +83,18 @@ import TranslatorCore
             while !client.isConnected, Date() < deadline { try? await Task.sleep(for: .milliseconds(5)) }
         }
         var timedOut = false
-        if timeoutWrite {
+        if timeoutWrite || timeoutReply {
             do {
-                _ = try await client.send("blocked", params: ["text": String(repeating: "x", count: 800_000)])
+                if timeoutWrite {
+                    _ = try await client.send("blocked", params: ["text": String(repeating: "x", count: 800_000)])
+                } else {
+                    _ = try await client.send("unanswered")
+                }
             } catch let error as IPCError {
                 timedOut = error.code == "timeout"
             } catch {}
+        }
+        if timeoutWrite {
             let marker = arguments[1] + ".reconnected"
             while !FileManager.default.fileExists(atPath: marker) || !client.isConnected {
                 if Date() >= deadline { break }
@@ -152,40 +160,55 @@ async def exercise(
     backpressure: bool = False,
     restart_handshake: bool = False,
     timeout_write: bool = False,
+    timeout_reply: bool = False,
 ) -> tuple[dict[str, object], list[str], float]:
     socket = Path("/tmp/tr-client-" + uuid.uuid4().hex[:12] + ".sock")
     methods: list[str] = []
     tasks: list[asyncio.Task[None]] = []
+    reconnected = asyncio.Event()
 
     async def connected(
         reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         task = asyncio.current_task()
         assert task is not None
+        first_connection = not tasks
         tasks.append(task)
+        if timeout_write and first_connection:
+            peer_socket = writer.get_extra_info("socket")
+            peer_socket.setsockopt(
+                socket_module.SOL_SOCKET, socket_module.SO_RCVBUF, 8192
+            )
         try:
             raw = await reader.readline()
             request = cast(dict[str, object], json.loads(raw))
-            assert request["params"] == (
-                {"window_session": True} if window_session else {}
-            )
+            expected = {"identity_only": True}
+            if window_session:
+                expected["window_session"] = True
+            assert request["params"] == expected
             methods.append(str(request["method"]))
-            if restart_handshake and len(tasks) == 1:
+            if restart_handshake and first_connection:
                 socket.with_suffix(".sock.writing").touch()
                 await reader.read()
                 return
             await response(writer, request["id"])
-            if timeout_write and len(tasks) == 1:
-                # A partially delivered NDJSON command must end with EOF at its
-                # deadline, even when the peer resumes reading afterwards.
-                await asyncio.sleep(0.35)
-                remainder = await reader.read()
-                assert remainder and b"\n" not in remainder
+            if timeout_write and first_connection:
+                # Keep the writer under backpressure until its timeout closes the
+                # first socket and the replacement has actually handshaken.
+                first_byte = await reader.readexactly(1)
+                writer.transport.pause_reading()
+                await asyncio.wait_for(reconnected.wait(), 5)
+                writer.transport.resume_reading()
+                remainder = first_byte + await reader.read()
+                assert b"\n" not in remainder, (
+                    "first socket received a complete command"
+                )
                 methods.append("partial_eof")
                 return
             if timeout_write:
+                reconnected.set()
                 socket.with_suffix(".sock.reconnected").touch()
-            if backpressure and len(tasks) == 1:
+            if backpressure and first_connection:
                 # The reader stays open with a full receive buffer, as an unresponsive
                 # backend would. The client must still close and reconnect immediately.
                 await reader.readexactly(1)
@@ -196,7 +219,9 @@ async def exercise(
                 request = cast(dict[str, object], json.loads(raw))
                 methods.append(str(request["method"]))
                 # Longer than the handshake recv timeout: normal reads must be blocking.
-                if not timeout_write:
+                if timeout_reply and request["method"] == "unanswered":
+                    continue
+                if not timeout_write and not timeout_reply:
                     await asyncio.sleep(1.2)
                 writer.write(frame({"id": request["id"], "ok": True, "result": {}}))
                 await writer.drain()
@@ -209,7 +234,9 @@ async def exercise(
             except ConnectionError:
                 pass
 
-    server = await asyncio.start_unix_server(connected, path=socket)
+    server = await asyncio.start_unix_server(
+        connected, path=socket, limit=16 * 1024 if timeout_write else 64 * 1024
+    )
     started = time.monotonic()
     process: asyncio.subprocess.Process | None = None
     try:
@@ -220,6 +247,7 @@ async def exercise(
             *(["--backpressure"] if backpressure else []),
             *(["--restart-handshake"] if restart_handshake else []),
             *(["--timeout-write"] if timeout_write else []),
+            *(["--timeout-reply"] if timeout_reply else []),
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -246,7 +274,9 @@ async def exercise(
         socket.with_suffix(".sock.reconnected").unlink(missing_ok=True)
 
 
-@pytest.mark.parametrize("scenario", ["backpressure", "handshake", "timeout"])
+@pytest.mark.parametrize(
+    "scenario", ["backpressure", "handshake", "timeout", "timeout-reply"]
+)
 def test_stalled_writer_or_handshake_never_replays_commands(
     client_harness: Path, scenario: str
 ) -> None:
@@ -273,9 +303,14 @@ def test_stalled_writer_or_handshake_never_replays_commands(
             backpressure=scenario == "backpressure",
             restart_handshake=scenario == "handshake",
             timeout_write=scenario == "timeout",
+            timeout_reply=scenario == "timeout-reply",
         )
     )
-    assert result["request_sent"] is True and result["failure"] == ""
+    assert result["request_sent"] is True and result["failure"] == "", (result, methods)
+    if scenario == "timeout-reply":
+        assert result["timed_out"] is True
+        assert methods == ["ping", "unanswered", "settings.get"]
+        return
     if scenario == "backpressure":
         assert result["old_failures"] == 2
         assert float(str(result["close_ms"])) < 500

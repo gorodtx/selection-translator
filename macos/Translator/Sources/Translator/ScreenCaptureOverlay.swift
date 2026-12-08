@@ -37,8 +37,18 @@ final class ScreenCaptureOverlay {
         content.revealIfReady()
     }
 
-    func restoreFocus() {
-        if panel.isVisible { panel.makeKey() }
+    func restoreFocus(keepingBelow translations: [NSWindow] = []) {
+        guard panel.isVisible else { return }
+        panel.makeKey()
+        guard !translations.isEmpty, let order = NSWindow.windowNumbers(options: []) else { return }
+        let popupNumbers = Set(translations.map(\.windowNumber))
+        // AppKit can raise the new key window when Translator itself is active.
+        // Keep the entire remaining capture stack readable above the frozen frame.
+        guard let cover = order.firstIndex(of: NSNumber(value: panel.windowNumber)),
+              let bottomPopup = order.lastIndex(where: { popupNumbers.contains($0.intValue) }),
+              cover < bottomPopup
+        else { return }
+        panel.order(.below, relativeTo: order[bottomPopup].intValue)
     }
 
     func close(after pending: Task<Void, Never>? = nil) {

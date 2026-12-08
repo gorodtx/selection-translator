@@ -121,6 +121,80 @@ _PROVIDER_FAILURES: ContextVar[list[str] | None] = ContextVar(
 )
 
 
+@dataclass(slots=True)
+class _FirstPartial:
+    query: str
+    source_echo: str
+    target_lang: str
+    callback: Callable[[TranslationResult], None]
+    owner: asyncio.Task[object] | None
+    started: float
+    published: bool = False
+
+    @property
+    def waiting(self) -> bool:
+        return not self.published and (
+            self.owner is None or not self.owner.cancelling()
+        )
+
+    def _valid(self, candidates: list[str]) -> list[str]:
+        return [
+            value
+            for value in candidates
+            if normalize_whitespace(value).casefold() != self.source_echo
+            and _usable_translation(
+                value, query=self.query, target_lang=self.target_lang
+            )
+            is not None
+        ]
+
+    def network(self, *, cambridge: list[str], google: list[str]) -> None:
+        if not self.waiting:
+            return
+        ranked = _compose_ranked_translation(
+            query=self.query,
+            target_lang=self.target_lang,
+            cambridge_translations=self._valid(
+                select_translation_candidates(cambridge)
+            ),
+            google_translations=self._valid(select_translation_candidates(google)),
+        )
+        self.publish(ranked)
+
+    def local(self, lookup: apple.AppleLookup) -> None:
+        if self.waiting:
+            self.publish(
+                _apple_partial_candidate(
+                    lookup, query=self.query, target_lang=self.target_lang
+                )
+            )
+
+    def publish(self, translation: str | None) -> None:
+        if not self.waiting or not translation:
+            return
+        valid = self._valid(_split_translations(translation))
+        if not valid:
+            return
+        self.published = True
+        _log_stage_elapsed("first_partial", _elapsed_ms(self.started))
+        try:
+            self.callback(
+                TranslationResult(
+                    translation_ru=FieldValue.present(
+                        TranslationSeparator.DEFAULT.value.join(valid)
+                    )
+                )
+            )
+        except Exception:
+            _LOGGER.exception("translation partial callback failed")
+
+
+# Child tasks inherit the observer of their own lookup, like source consent.
+_ACTIVE_PARTIAL: ContextVar[_FirstPartial | None] = ContextVar(
+    "translation_first_partial", default=None
+)
+
+
 def _record_provider_failure(provider: str) -> None:
     failures = _PROVIDER_FAILURES.get()
     if failures is not None and provider not in failures:
@@ -161,6 +235,19 @@ async def translate_async(
     sources_token = _ACTIVE_SOURCES.set(sources or SourceToggles())
     failures: list[str] = []
     failures_token = _PROVIDER_FAILURES.set(failures)
+    first = (
+        _FirstPartial(
+            query=normalize_lookup_text(lookup_text or text.strip()),
+            source_echo=normalize_whitespace(text).casefold(),
+            target_lang=target_lang,
+            callback=on_partial,
+            owner=asyncio.current_task(),
+            started=time.perf_counter(),
+        )
+        if on_partial is not None
+        else None
+    )
+    partial_token = _ACTIVE_PARTIAL.set(first)
     try:
         if fetcher is not None:
             result = await _translate_with_fetcher_async(
@@ -171,7 +258,6 @@ async def translate_async(
                 fetcher,
                 language_base,
                 definitions_base,
-                on_partial,
             )
         else:
             async with aiohttp.ClientSession() as session:
@@ -184,7 +270,6 @@ async def translate_async(
                     async_fetcher,
                     language_base,
                     definitions_base,
-                    on_partial,
                 )
         # Wait for Apple/local and alternate-source fallbacks before surfacing
         # a provider outage. A valid empty response remains a normal no-match.
@@ -195,6 +280,7 @@ async def translate_async(
             )
         return result
     finally:
+        _ACTIVE_PARTIAL.reset(partial_token)
         _PROVIDER_FAILURES.reset(failures_token)
         _ACTIVE_SOURCES.reset(sources_token)
 
@@ -207,7 +293,6 @@ async def _translate_with_fetcher_async(
     fetcher: AsyncFetcher,
     language_base: LanguageBase | None = None,
     definitions_base: DefinitionsBase | None = None,
-    on_partial: Callable[[TranslationResult], None] | None = None,
 ) -> TranslationResult:
     """Run the network pipeline and, on macOS, race it against Apple's engines.
 
@@ -234,43 +319,19 @@ async def _translate_with_fetcher_async(
             fetcher,
             language_base,
             definitions_base,
-            on_partial,
         )
-    apple_task = _start_lookup_task(
-        apple.lookup(
-            text=network_text,
-            lookup_text=resolved_lookup_text,
-            source_lang=source_lang,
-            target_lang=target_lang,
-            allow_dictionary=toggles.apple_dictionary,
-            allow_translation=toggles.apple_translation,
-        )
+    lookup = partial(
+        apple.lookup,
+        text=network_text,
+        lookup_text=resolved_lookup_text,
+        source_lang=source_lang,
+        target_lang=target_lang,
+        allow_dictionary=toggles.apple_dictionary,
+        allow_translation=toggles.apple_translation,
     )
-    partial_emitted = False
-
-    def forward_partial(result: TranslationResult) -> None:
-        nonlocal partial_emitted
-        partial_emitted = True
-        if on_partial is not None:
-            on_partial(result)
-
-    async def apple_partial_watch() -> None:
-        try:
-            apple_lookup = await asyncio.shield(apple_task)
-        except Exception:
-            return
-        if partial_emitted:
-            return
-        candidate = _apple_partial_candidate(
-            apple_lookup, query=resolved_lookup_text, target_lang=target_lang
-        )
-        if candidate is None:
-            return
-        _log_stage_elapsed("apple_partial", 0.0)
-        forward_partial(TranslationResult(translation_ru=FieldValue.present(candidate)))
-
-    watcher = (
-        asyncio.create_task(apple_partial_watch()) if on_partial is not None else None
+    first = _ACTIVE_PARTIAL.get()
+    apple_task = _start_lookup_task(
+        lookup(on_update=first.local) if first is not None else lookup()
     )
     try:
         result = await _translate_network_async(
@@ -281,27 +342,23 @@ async def _translate_with_fetcher_async(
             fetcher,
             language_base,
             definitions_base,
-            forward_partial,
+        )
+        # A local-only or fallback result is primary work, not optional enrichment.
+        # Cold on-device responses still get the enabled engine's bounded budget.
+        apple_wait_s = (
+            _APPLE_FINAL_WAIT_S
+            if result.translation_ru.is_present
+            else max(
+                apple.DEFAULT_DEFINE_TIMEOUT_S if toggles.apple_dictionary else 0.0,
+                apple.DEFAULT_TRANSLATE_TIMEOUT_S if toggles.apple_translation else 0.0,
+            )
+        )
+        apple_lookup = await _resolve_apple_lookup(apple_task, timeout_s=apple_wait_s)
+        return merge_apple_lookup(
+            result, apple_lookup, query=resolved_lookup_text, target_lang=target_lang
         )
     finally:
-        if watcher is not None and not watcher.done():
-            watcher.cancel()
-            with suppress(asyncio.CancelledError):
-                await watcher
-    # A local-only or fallback result is primary work, not optional enrichment.
-    # Cold on-device responses still get the enabled engine's bounded budget.
-    apple_wait_s = (
-        _APPLE_FINAL_WAIT_S
-        if result.translation_ru.is_present
-        else max(
-            apple.DEFAULT_DEFINE_TIMEOUT_S if toggles.apple_dictionary else 0.0,
-            apple.DEFAULT_TRANSLATE_TIMEOUT_S if toggles.apple_translation else 0.0,
-        )
-    )
-    apple_lookup = await _resolve_apple_lookup(apple_task, timeout_s=apple_wait_s)
-    return merge_apple_lookup(
-        result, apple_lookup, query=resolved_lookup_text, target_lang=target_lang
-    )
+        await _cancel_lookup_tasks(apple_task)
 
 
 async def _resolve_apple_lookup(
@@ -311,8 +368,8 @@ async def _resolve_apple_lookup(
 ) -> apple.AppleLookup | None:
     try:
         return await asyncio.wait_for(asyncio.shield(task), timeout_s)
-    except (TimeoutError, asyncio.CancelledError):
-        await _cancel_lookup_task(task)
+    except TimeoutError:
+        await _cancel_lookup_tasks(task)
         return None
     except Exception:
         return None
@@ -322,7 +379,7 @@ def _apple_definition_applies(definition: apple.AppleDefinition, query: str) -> 
     return definition.matches(query) or count_words(query) == 1
 
 
-def _apple_machine_candidate(
+def _usable_translation(
     machine_translation: str | None, *, query: str, target_lang: str
 ) -> str | None:
     if not machine_translation:
@@ -338,7 +395,7 @@ def _apple_machine_candidate(
 def _apple_partial_candidate(
     lookup: apple.AppleLookup, *, query: str, target_lang: str
 ) -> str | None:
-    machine = _apple_machine_candidate(
+    machine = _usable_translation(
         lookup.machine_translation, query=query, target_lang=target_lang
     )
     if machine is not None:
@@ -368,7 +425,7 @@ def merge_apple_lookup(
         if definition is not None and applies
         else []
     )
-    machine = _apple_machine_candidate(
+    machine = _usable_translation(
         lookup.machine_translation, query=query, target_lang=target_lang
     )
     existing = (
@@ -431,11 +488,12 @@ async def _translate_network_async(
     fetcher: AsyncFetcher,
     language_base: LanguageBase | None = None,
     definitions_base: DefinitionsBase | None = None,
-    on_partial: Callable[[TranslationResult], None] | None = None,
 ) -> TranslationResult:
     started = time.perf_counter()
     language_base_task: asyncio.Task[list[Example]] | None = None
     definitions_task: asyncio.Task[list[str]] | None = None
+    google_prefetch_task: asyncio.Task[GoogleResult] | None = None
+    cambridge_task: asyncio.Task[CambridgeResult] | None = None
     try:
         network_text = text.strip()
         if not network_text:
@@ -457,15 +515,18 @@ async def _translate_network_async(
         )
 
         if _prefer_google_primary(resolved_lookup_text):
+            cambridge_task = _start_lookup_task(
+                _run_cambridge_with_budget(resolved_lookup_text, fetcher)
+            )
             return await _translate_google_primary_with_cambridge_best_effort_async(
                 network_text=network_text,
                 lookup_text=resolved_lookup_text,
                 source_lang=source_lang,
                 target_lang=target_lang,
                 fetcher=fetcher,
+                cambridge_task=cambridge_task,
                 language_base_task=language_base_task,
                 definitions_task=definitions_task,
-                on_partial=on_partial,
             )
 
         word_count = count_words(resolved_lookup_text)
@@ -535,8 +596,7 @@ async def _translate_network_async(
                         timeout_s=_GOOGLE_SECOND_RECOVERY_TIMEOUT_S,
                         attempt_id=4,
                     )
-            _emit_partial(on_partial, FieldValue.from_optional(translation_ru))
-            _log_stage_elapsed("first_partial", _elapsed_ms(started))
+            _emit_partial(translation_ru)
             fallback_examples = await _resolve_examples_fallback(
                 language_base_task,
                 primary_count=len(
@@ -576,10 +636,10 @@ async def _translate_network_async(
                 ),
             )
 
-        google_prefetch_task: asyncio.Task[GoogleResult] = asyncio.create_task(
+        google_prefetch_task = asyncio.create_task(
             _run_google_with_budget(network_text, source_lang, target_lang, fetcher)
         )
-        cambridge_task: asyncio.Task[CambridgeResult] = asyncio.create_task(
+        cambridge_task = asyncio.create_task(
             _run_cambridge_with_budget(resolved_lookup_text, fetcher)
         )
         cambridge_result = await _await_cambridge_prefetch(
@@ -601,10 +661,7 @@ async def _translate_network_async(
                     cambridge_completed_result is not None
                     and cambridge_completed_result.translations
                 ):
-                    if not google_prefetch_task.done():
-                        google_prefetch_task.cancel()
-                        with suppress(asyncio.CancelledError):
-                            await google_prefetch_task
+                    await _cancel_lookup_tasks(google_prefetch_task)
                     translation_ru = _compose_ranked_translation(
                         query=resolved_lookup_text,
                         target_lang=target_lang,
@@ -613,8 +670,7 @@ async def _translate_network_async(
                         ),
                         google_translations=[],
                     )
-                    _emit_partial(on_partial, FieldValue.from_optional(translation_ru))
-                    _log_stage_elapsed("first_partial", _elapsed_ms(started))
+                    _emit_partial(translation_ru)
                     fallback_examples = await _resolve_examples_fallback(
                         language_base_task,
                         primary_count=len(
@@ -651,10 +707,7 @@ async def _translate_network_async(
                 cambridge_empty_recovery_result = await _await_cambridge_completion(
                     cambridge_task
                 )
-            if not cambridge_task.done():
-                cambridge_task.cancel()
-                with suppress(asyncio.CancelledError):
-                    await cambridge_task
+            await _cancel_lookup_tasks(cambridge_task)
             cambridge_recovery_translations = (
                 select_translation_candidates(
                     cambridge_empty_recovery_result.translations
@@ -671,8 +724,7 @@ async def _translate_network_async(
                 cambridge_translations=cambridge_recovery_translations,
                 prefetched_google_result=prefetched_google_result,
             )
-            _emit_partial(on_partial, FieldValue.from_optional(translation_ru))
-            _log_stage_elapsed("first_partial", _elapsed_ms(started))
+            _emit_partial(translation_ru)
             fallback_examples = await _resolve_examples_fallback(
                 language_base_task,
                 primary_count=len(
@@ -734,9 +786,7 @@ async def _translate_network_async(
                     google_augment_result.translations
                 )
         else:
-            google_prefetch_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await google_prefetch_task
+            await _cancel_lookup_tasks(google_prefetch_task)
 
         translation_ru = _compose_ranked_translation(
             query=resolved_lookup_text,
@@ -755,8 +805,7 @@ async def _translate_network_async(
             current_translation=translation_ru,
             secondary_translations=cambridge_meta,
         )
-        _emit_partial(on_partial, FieldValue.from_optional(translation_ru))
-        _log_stage_elapsed("first_partial", _elapsed_ms(started))
+        _emit_partial(translation_ru)
         fallback_examples = await _resolve_examples_fallback(
             language_base_task,
             primary_count=len(filter_examples(cambridge_result.examples)),
@@ -787,8 +836,9 @@ async def _translate_network_async(
             ),
         )
     finally:
-        await _cancel_lookup_task(language_base_task)
-        await _cancel_lookup_task(definitions_task)
+        await _cancel_lookup_tasks(
+            google_prefetch_task, cambridge_task, language_base_task, definitions_task
+        )
         _log_total_elapsed(_elapsed_ms(started))
 
 
@@ -799,14 +849,10 @@ async def _translate_google_primary_with_cambridge_best_effort_async(
     source_lang: str,
     target_lang: str,
     fetcher: AsyncFetcher,
+    cambridge_task: asyncio.Task[CambridgeResult],
     language_base_task: asyncio.Task[list[Example]] | None,
     definitions_task: asyncio.Task[list[str]] | None,
-    on_partial: Callable[[TranslationResult], None] | None = None,
 ) -> TranslationResult:
-    started = time.perf_counter()
-    cambridge_task = asyncio.create_task(
-        _run_cambridge_with_budget(lookup_text, fetcher)
-    )
     google_result = await _run_google_with_budget(
         network_text,
         source_lang,
@@ -830,9 +876,7 @@ async def _translate_google_primary_with_cambridge_best_effort_async(
         with suppress(Exception):
             cambridge_result = cambridge_task.result()
     else:
-        cambridge_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await cambridge_task
+        await _cancel_lookup_tasks(cambridge_task)
 
     cambridge_candidates = select_translation_candidates(cambridge_result.translations)
     translation_ru = _compose_ranked_translation(
@@ -841,8 +885,7 @@ async def _translate_google_primary_with_cambridge_best_effort_async(
         cambridge_translations=cambridge_candidates,
         google_translations=google_candidates,
     )
-    _emit_partial(on_partial, FieldValue.from_optional(translation_ru))
-    _log_stage_elapsed("first_partial", _elapsed_ms(started))
+    _emit_partial(translation_ru)
     fallback_examples = await _resolve_examples_fallback(
         language_base_task,
         primary_count=len(filter_examples(cambridge_result.examples)),
@@ -960,12 +1003,6 @@ async def _await_google_prefetch(
         awaitable = task if cancel_on_timeout else asyncio.shield(task)
         return await asyncio.wait_for(awaitable, timeout=timeout_s)
     except TimeoutError:
-        if cancel_on_timeout:
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-        return None
-    except asyncio.CancelledError:
         return None
     except Exception:
         return None
@@ -980,8 +1017,6 @@ async def _await_cambridge_prefetch(
         return await asyncio.wait_for(asyncio.shield(task), timeout=timeout_s)
     except TimeoutError:
         return None
-    except asyncio.CancelledError:
-        return None
     except Exception:
         return None
 
@@ -991,8 +1026,6 @@ async def _await_cambridge_completion(
 ) -> CambridgeResult | None:
     try:
         return await task
-    except asyncio.CancelledError:
-        return None
     except Exception:
         return None
 
@@ -1007,14 +1040,21 @@ async def _run_cambridge_with_budget(
         )
     started = time.perf_counter()
     timed_out = False
+    first = _ACTIVE_PARTIAL.get()
+
+    def publish_bilingual(translations: list[str]) -> None:
+        if first is not None:
+            first.network(cambridge=translations, google=[])
+
     try:
         result = await asyncio.wait_for(
-            translate_cambridge(text, fetcher),
+            translate_cambridge(text, fetcher, on_bilingual=publish_bilingual)
+            if first is not None
+            else translate_cambridge(text, fetcher),
             timeout=_PROVIDER_BUDGET.cambridge_en_ru_timeout_s,
         )
         if result.failed:
             _record_provider_failure("cambridge")
-        return result
     except TimeoutError:
         timed_out = True
         _record_provider_failure("cambridge")
@@ -1034,6 +1074,9 @@ async def _run_cambridge_with_budget(
         )
     finally:
         _log_provider_elapsed("cambridge", _elapsed_ms(started), timed_out)
+    if first is not None:
+        first.network(cambridge=result.translations, google=[])
+    return result
 
 
 async def _run_google_with_budget(
@@ -1053,7 +1096,6 @@ async def _run_google_with_budget(
         )
         if result.failed:
             _record_provider_failure("google")
-        return result
     except TimeoutError:
         timed_out = True
         _record_provider_failure("google")
@@ -1063,6 +1105,10 @@ async def _run_google_with_budget(
         return GoogleResult(translations=[], definitions_en=[])
     finally:
         _log_provider_elapsed("google", _elapsed_ms(started), timed_out)
+    first = _ACTIVE_PARTIAL.get()
+    if first is not None:
+        first.network(cambridge=[], google=result.translations)
+    return result
 
 
 async def _recover_empty_translation_async(
@@ -1140,19 +1186,10 @@ def _log_stage_elapsed(name: str, elapsed_ms: float) -> None:
     _LOGGER.debug("translation.%s.elapsed_ms=%.1f", name, elapsed_ms)
 
 
-def _emit_partial(
-    on_partial: Callable[[TranslationResult], None] | None,
-    translation_ru: FieldValue,
-) -> None:
-    if on_partial is None or not translation_ru.is_present:
-        return
-    on_partial(
-        TranslationResult(
-            translation_ru=translation_ru,
-            definitions_en=(),
-            examples=(),
-        )
-    )
+def _emit_partial(translation: str | None) -> None:
+    first = _ACTIVE_PARTIAL.get()
+    if first is not None:
+        first.publish(translation)
 
 
 def _needs_more_variants(translations: list[str]) -> bool:
@@ -1234,7 +1271,7 @@ async def _resolve_examples_fallback(
     if task is None:
         return []
     if primary_count >= _LANGUAGE_BASE_EXAMPLE_LIMIT:
-        await _cancel_lookup_task(task)
+        await _cancel_lookup_tasks(task)
         return []
     return await _resolve_lookup_task(task, default=[], label="examples")
 
@@ -1247,7 +1284,7 @@ async def _resolve_definitions_fallback(
     if task is None:
         return []
     if primary_count >= _DEFINITIONS_LIMIT:
-        await _cancel_lookup_task(task)
+        await _cancel_lookup_tasks(task)
         return []
     return await _resolve_lookup_task(task, default=[], label="definitions")
 
@@ -1263,20 +1300,19 @@ async def _resolve_lookup_task[T](
     started = time.perf_counter()
     try:
         return await task
-    except asyncio.CancelledError:
-        return default
     except Exception:
         return default
     finally:
         _log_stage_elapsed(f"lookup_{label}_wait", _elapsed_ms(started))
 
 
-async def _cancel_lookup_task(task: asyncio.Task[object] | None) -> None:
-    if task is None or task.done():
-        return
-    task.cancel()
-    with suppress(asyncio.CancelledError):
-        await task
+async def _cancel_lookup_tasks(*tasks: asyncio.Task[object] | None) -> None:
+    children = [task for task in tasks if task is not None]
+    for task in children:
+        if not task.done():
+            task.cancel()
+    if children:
+        await asyncio.gather(*children, return_exceptions=True)
 
 
 async def _language_base_examples_async(

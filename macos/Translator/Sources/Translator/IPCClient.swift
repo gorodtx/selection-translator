@@ -372,7 +372,8 @@ final class IPCClient: @unchecked Sendable {
             var blocking = timeval(tv_sec: 0, tv_usec: 0)
             _ = setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &blocking, length)
         }
-        let params: [String: Any] = windowSession ? ["window_session": true] : [:]
+        var params = ["identity_only": true]
+        if windowSession { params["window_session"] = true }
         guard let request = try? IPCFraming.request(id: 0, method: IPCMethod.ping, params: params),
               writeAll(socket, request) else { return .unavailable }
         var framer = LineFramer()

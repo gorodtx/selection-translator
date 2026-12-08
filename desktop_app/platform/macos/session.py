@@ -92,6 +92,7 @@ class BackendSession:
     ) -> None:
         self._services = services
         self._config = config
+        self._lookup_sources = config.sources
         self._dispatch = dispatch
         self._emit = emit
         self._save_config = save_config
@@ -181,8 +182,11 @@ class BackendSession:
             self._notify(notify_messages.no_sources_enabled())
             self._emit_state(Phase.ERROR)
             return self.snapshot()
-        if self._state.memory.can_reuse(
-            prepared.display_text, loading=self._presenter.state.loading
+        if (
+            self._lookup_sources == self._config.sources
+            and self._state.memory.can_reuse(
+                prepared.display_text, loading=self._presenter.state.loading
+            )
         ):
             if not self._state.request.is_active(self._state.request.current_id):
                 # Cancellation preserves the finished result for reuse. Give its
@@ -193,6 +197,7 @@ class BackendSession:
                 self._apply_current_result()
             self._emit_state(Phase.FINAL)
             return self.snapshot()
+        self._lookup_sources = self._config.sources
         self.cancel()
         request_id = self._state.request.next_id()
         if prepared.cached is not None:
@@ -277,7 +282,10 @@ class BackendSession:
             self._translation_users[future] = self._translation_users.get(future, 0) + 1
 
     def _apply_partial(self, request_id: int, result: TranslationResult) -> None:
-        if not self._state.request.is_active(request_id):
+        if (
+            not self._state.request.is_active(request_id)
+            or not self._presenter.state.loading
+        ):
             return
         if result.status is not TranslationStatus.SUCCESS:
             return
@@ -326,6 +334,7 @@ class BackendSession:
             raise SessionError(ErrorCode.NO_ACTIVE_ENTRY, "Entry has no translation.")
         self.cancel()
         self._state.request.next_id()
+        self._lookup_sources = self._config.sources
         self._state.memory.set_entry(item)
         self._presenter.begin(item.text)
         self._apply_current_result()

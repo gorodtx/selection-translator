@@ -522,6 +522,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return nil }
         let lookup = TranslationModel(app: model, text: text)
+        lookup.prepareConnection()
         let id = showPopup(lookup, at: pointer ?? NSEvent.mouseLocation)
         Task { await lookup.translate(text) }
         return id

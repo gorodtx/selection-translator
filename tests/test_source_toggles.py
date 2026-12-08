@@ -206,6 +206,53 @@ def test_changing_a_toggle_drops_cached_results() -> None:
     assert service.sources.google is False
 
 
+def test_old_lookup_finishes_for_its_window_after_switching_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from concurrent.futures import Future
+    from queue import Queue
+
+    from desktop_app.infrastructure.services import translation_service
+    from desktop_app.infrastructure.services.runtime import AsyncRuntime
+
+    calls: Queue[tuple[SourceToggles, Future[TranslationResult]]] = Queue()
+
+    async def lookup(
+        *_args: str, sources: SourceToggles, **_kwargs: object
+    ) -> TranslationResult:
+        gate: Future[TranslationResult] = Future()
+        calls.put((sources, gate))
+        return await asyncio.wrap_future(gate)
+
+    monkeypatch.setattr(translation_service, "translate_async", lookup)
+    runtime = AsyncRuntime()
+    service = translation_service.TranslationService(runtime, ResultCache())
+    old = TranslationResult(translation_ru=FieldValue.present("раньше"))
+    new = TranslationResult(translation_ru=FieldValue.present("сейчас"))
+    runtime.start()
+    try:
+        first = service.translate("bank", "bank", "en", "ru")
+        old_sources, first_gate = calls.get(timeout=2)
+        assert old_sources.google
+        changed = SourceToggles(google=False)
+        service.update_sources(changed)
+        second = service.translate("bank", "bank", "en", "ru")
+        assert second is not first
+        sources, second_gate = calls.get(timeout=2)
+        assert sources == changed
+        second_gate.set_result(new)
+        assert second.result(timeout=2) == new
+        first_gate.set_result(old)
+        assert first.result(timeout=2) == old
+        assert service.get_cached("bank", "en", "ru") == new
+    finally:
+        service.cancel_active()
+        asyncio.run_coroutine_threadsafe(service.close(), runtime.loop).result(
+            timeout=2
+        )
+        runtime.stop()
+
+
 def test_updating_to_the_same_toggles_keeps_the_cache() -> None:
     from desktop_app.infrastructure.services.runtime import AsyncRuntime
     from desktop_app.infrastructure.services.translation_service import (
@@ -305,6 +352,15 @@ def _session_with(
         save_config=lambda config: None,
     )
     return session, notes, asked
+
+
+def test_repeat_in_same_window_uses_new_sources_after_settings_change() -> None:
+    session, _, asked = _session_with(SourceToggles())
+    session.translate("bank")
+    session.use_config(replace(session.config, sources=SourceToggles(google=False)))
+    session.translate("bank")
+    session.translate("bank")
+    assert asked == ["bank", "bank"]
 
 
 def test_switching_everything_off_says_so_instead_of_going_quiet() -> None:

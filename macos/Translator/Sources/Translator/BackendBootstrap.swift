@@ -212,7 +212,7 @@ private enum BackendProbe: Sendable {
         guard connected == 0 else {
             return [ENOENT, ECONNREFUSED].contains(errno) ? .absent : .occupied
         }
-        let request = Data("{\"id\":\"bootstrap\",\"method\":\"ping\",\"params\":{}}\n".utf8)
+        let request = Data("{\"id\":\"bootstrap\",\"method\":\"ping\",\"params\":{\"identity_only\":true}}\n".utf8)
         let sent = request.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
         guard sent == request.count else { return .occupied }
         var data = Data()

@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
+import logging
 import os
 import threading
 from typing import cast
@@ -47,8 +48,21 @@ def _future_set() -> set[Future[object]]:
     return set()
 
 
-def _future_map() -> dict[str, Future[TranslationResult]]:
-    return {}
+type _PreviewCallback = Callable[[TranslationResult], None]
+
+
+@dataclass(slots=True)
+class _SharedLookup:
+    future: Future[TranslationResult] = field(init=False)
+    listeners: list[_PreviewCallback] = field(default_factory=list)
+    preview: TranslationResult | None = None
+
+
+def _notify_preview(listener: _PreviewCallback, result: TranslationResult) -> None:
+    try:
+        listener(result)
+    except Exception:
+        logging.getLogger(__name__).exception("Translation preview listener failed")
 
 
 def _thread_lock() -> threading.Lock:
@@ -66,7 +80,7 @@ class TranslationService:
     _session_lock: asyncio.Lock | None = None
     _http_cache: HttpCache = field(default_factory=HttpCache)
     _active: set[Future[object]] = field(default_factory=_future_set)
-    _inflight: dict[str, Future[TranslationResult]] = field(default_factory=_future_map)
+    _inflight: dict[str, _SharedLookup] = field(default_factory=dict)
     _state_lock: threading.Lock = field(default_factory=_thread_lock, repr=False)
     _generation: int = 0
     _language_base: LanguageBase = field(init=False)
@@ -90,28 +104,52 @@ class TranslationService:
         on_partial: Callable[[TranslationResult], None] | None = None,
     ) -> Future[TranslationResult]:
         cache_key = _translation_key(text, source_lang, target_lang)
-        cached = self.result_cache.get(cache_key)
-        if cached is not None:
-            future: Future[TranslationResult] = Future()
-            future.set_result(cached)
-            return future
+        replay: TranslationResult | None = None
         with self._state_lock:
-            inflight = self._inflight.get(cache_key)
-            if inflight is not None and not inflight.done():
-                return inflight
-            generation = self._generation
-        coro = self._translate_async(
-            text,
-            lookup_text,
-            source_lang,
-            target_lang,
-            generation=generation,
-            cache_key=cache_key,
-            on_partial=on_partial,
-        )
-        future = asyncio.run_coroutine_threadsafe(coro, self.runtime.loop)
-        self._register_future(cast(Future[object], future))
-        self._register_inflight(cache_key, future)
+            cached = self.result_cache.get(cache_key)
+            if cached is not None:
+                ready: Future[TranslationResult] = Future()
+                ready.set_result(cached)
+                return ready
+            lookup = self._inflight.get(cache_key)
+            new_lookup = False
+            if lookup is None or lookup.future.done():
+                new_lookup = True
+                lookup = _SharedLookup()
+                loop = self.runtime.loop
+                lookup.future = asyncio.run_coroutine_threadsafe(
+                    self._translate_async(
+                        text,
+                        lookup_text,
+                        source_lang,
+                        target_lang,
+                        generation=self._generation,
+                        cache_key=cache_key,
+                        sources=self.sources,
+                        lookup=lookup,
+                    ),
+                    loop,
+                )
+                self._inflight[cache_key] = lookup
+                self._active.add(cast(Future[object], lookup.future))
+            if on_partial is not None:
+                replay = lookup.preview
+                if replay is None:
+                    lookup.listeners.append(on_partial)
+            future = lookup.future
+
+        if new_lookup:
+            # add_done_callback may run inline for an already completed Future.
+            def discard(done: Future[TranslationResult]) -> None:
+                with self._state_lock:
+                    self._active.discard(cast(Future[object], done))
+                    current = self._inflight.get(cache_key)
+                    if current is not None and current.future is done:
+                        del self._inflight[cache_key]
+
+            future.add_done_callback(discard)
+        if on_partial is not None and replay is not None:
+            _notify_preview(on_partial, replay)
         return future
 
     def get_cached(
@@ -163,12 +201,9 @@ class TranslationService:
             self._generation += 1
             active = list(self._active)
             self._active.clear()
-            inflight = list(self._inflight.values())
             self._inflight.clear()
         for active_future in active:
             active_future.cancel()
-        for inflight_future in inflight:
-            inflight_future.cancel()
         asyncio.run_coroutine_threadsafe(self._abort_session(), self.runtime.loop)
 
     async def _translate_async(
@@ -180,20 +215,25 @@ class TranslationService:
         *,
         generation: int,
         cache_key: str,
-        on_partial: Callable[[TranslationResult], None] | None,
+        lookup: _SharedLookup,
+        sources: SourceToggles,
     ) -> TranslationResult:
         fetcher = await self._ensure_fetcher()
-        emitted = False
 
         def handle_partial(result: TranslationResult) -> None:
-            nonlocal emitted
-            if emitted or result.status is not TranslationStatus.SUCCESS:
+            if result.status is not TranslationStatus.SUCCESS:
                 return
-            if not self._is_generation_active(generation):
-                return
-            emitted = True
-            if on_partial is not None:
-                on_partial(result)
+            with self._state_lock:
+                if (
+                    lookup.preview is not None
+                    or generation != self._generation
+                    or lookup.future.cancelled()
+                ):
+                    return
+                lookup.preview = result
+                listeners, lookup.listeners = lookup.listeners, []
+            for listener in listeners:
+                _notify_preview(listener, result)
 
         result = await translate_async(
             text,
@@ -201,27 +241,30 @@ class TranslationService:
             target_lang,
             lookup_text=lookup_text,
             fetcher=fetcher,
-            language_base=self._language_base
-            if self.sources.offline_examples
-            else None,
+            language_base=self._language_base if sources.offline_examples else None,
             definitions_base=(
-                self._definitions_base if self.sources.definitions_pack else None
+                self._definitions_base if sources.definitions_pack else None
             ),
             on_partial=handle_partial,
-            sources=self.sources,
+            sources=sources,
         )
-        if not self._is_generation_active(generation):
-            raise asyncio.CancelledError()
-        if result.status is TranslationStatus.SUCCESS:
-            self.result_cache.set(cache_key, result)
+        with self._state_lock:
+            if generation != self._generation or lookup.future.cancelled():
+                raise asyncio.CancelledError()
+            if (
+                result.status is TranslationStatus.SUCCESS
+                and self._inflight.get(cache_key) is lookup
+            ):
+                self.result_cache.set(cache_key, result)
         return result
 
     def update_sources(self, sources: SourceToggles) -> None:
-        """A toggle change must not be answered from the old cache."""
-        if sources == self.sources:
-            return
-        self.sources = sources
-        self.result_cache.clear()
+        """Existing windows can finish with the sources they requested."""
+        with self._state_lock:
+            if sources != self.sources:
+                self.sources = sources
+                self._inflight.clear()
+                self.result_cache.clear()
 
     async def _refresh_examples_async(
         self,
@@ -274,23 +317,6 @@ class TranslationService:
                 self._active.discard(future)
 
         future.add_done_callback(_discard)
-
-    def _register_inflight(self, key: str, future: Future[TranslationResult]) -> None:
-        with self._state_lock:
-            self._inflight[key] = future
-
-        def _drop_if_current(done: Future[TranslationResult]) -> None:
-            del done
-            with self._state_lock:
-                current = self._inflight.get(key)
-                if current is future:
-                    self._inflight.pop(key, None)
-
-        future.add_done_callback(_drop_if_current)
-
-    def _is_generation_active(self, generation: int) -> bool:
-        with self._state_lock:
-            return generation == self._generation
 
     async def _abort_session(self) -> None:
         session = self._session

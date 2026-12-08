@@ -108,6 +108,7 @@ final class PopupPanelController: NSObject {
     /// The first height after showing is applied without animation: there is no open
     /// animation, so the panel must not visibly grow into its first size.
     private var sizedSinceShow = false
+    private var awaitsFirstResultGrowth = false
     /// A new lookup replaced the content of a panel already on screen: it keeps its
     /// height while loading instead of collapsing to one line and growing back.
     private var holdsHeightWhileLoading = false
@@ -188,6 +189,7 @@ final class PopupPanelController: NSObject {
         self.openHistory = openHistory
         let takesKey = announcement == nil
         discardPanelIfAppearanceChanged()
+        let reusesPanel = self.panel != nil
         let panel = ensurePanel()
         panel.level = takesKey ? .floating : .popUpMenu
         if !takesKey, panel.isKeyWindow { panel.orderOut(nil) }
@@ -197,6 +199,7 @@ final class PopupPanelController: NSObject {
         chrome.announcement = announcement
         self.width = width
         sizedSinceShow = false
+        awaitsFirstResultGrowth = takesKey && !compact && model.state.loading && model.popupResult.isEmpty
         holdsHeightWhileLoading = panel.isVisible
         chrome.showCount &+= 1
         // A new showing starts with no row highlighted.
@@ -206,9 +209,11 @@ final class PopupPanelController: NSObject {
         // The previous lookup's height animation may still be running (a second lookup
         // within 0.2 s); left alone it lands on its own frame, the old width, after this
         // show. A zero-length animation of the frame replaces it.
-        NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0
-            panel.animator().setFrame(panel.frame, display: false)
+        if reusesPanel {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                panel.animator().setFrame(panel.frame, display: false)
+            }
         }
         // Size from the content as it is now. A hidden window keeps its last drawing, so
         // the content is laid out and drawn before the panel is ordered front: otherwise
@@ -232,9 +237,9 @@ final class PopupPanelController: NSObject {
             hosting?.layoutSubtreeIfNeeded()
         }
         panel.displayIfNeeded()
-        // SwiftUI draws through layers, which reach the window server when the current
-        // transaction commits; commit now, so ordering front cannot show the old tree.
-        CATransaction.flush()
+        // A reused surface can still hold an earlier showing. A fresh surface has
+        // only its current tree, so let its layers commit with the normal display pass.
+        if reusesPanel { CATransaction.flush() }
         panel.invalidateShadow()
         panel.orderFrontRegardless()
         if takesKey {
@@ -343,15 +348,20 @@ final class PopupPanelController: NSObject {
             sizedSinceShow = true
             return
         }
+        let firstResultGrowth = awaitsFirstResultGrowth && target.height > panel.frame.height + 0.5
+            && !model.popupResult.isEmpty
+        if firstResultGrowth { awaitsFirstResultGrowth = false }
         if !sizedSinceShow || Motion.reduceMotion {
             sizedSinceShow = true
             panel.setFrame(target, display: true)
             panel.invalidateShadow()
             return
         }
-        // Maccy's verticallyResize: 0.2 s, top edge fixed.
+        // Make the first result readable quickly without clipping it behind the
+        // loading header for the whole standard resize. Later updates keep the
+        // usual top-anchored motion.
         NSAnimationContext.runAnimationGroup { context in
-            context.duration = 0.2
+            context.duration = firstResultGrowth ? 0.08 : 0.2
             context.allowsImplicitAnimation = false
             panel.animator().setFrame(target, display: true)
         } completionHandler: { [weak self, weak panel] in

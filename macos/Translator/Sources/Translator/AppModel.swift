@@ -43,6 +43,8 @@ final class AppModel {
     /// Set by the History window's owner. While it is open, the list follows new lookups
     /// and a reconnected backend; while it is closed, nobody would see a reload.
     @ObservationIgnored var historyWindowOpen = false
+    @ObservationIgnored private var historyReloadTask: Task<Void, Never>?
+    @ObservationIgnored private var historyChangedWhileReloading = false
     var ankiStatus = AnkiStatus()
     var ankiDecks: [String] = []
     /// The collection's note types, once Anki has listed them.
@@ -166,7 +168,7 @@ final class AppModel {
         guard state == .connected else { return }
         Task { await refreshAll() }
         // "Can’t Load History" said while the backend was away is no longer true.
-        if historyWindowOpen { Task { await reloadOpenHistory() } }
+        scheduleOpenHistoryReload()
     }
 
     func refreshAll() async {
@@ -363,7 +365,21 @@ final class AppModel {
     /// showing it: the newest lookup lands there, and SwiftUI would otherwise keep the old
     /// first row in place and leave the new one half under the toolbar.
     func translationSettled() {
-        if historyWindowOpen { Task { await reloadOpenHistory() } }
+        scheduleOpenHistoryReload()
+    }
+
+    private func scheduleOpenHistoryReload() {
+        guard historyWindowOpen else { return }
+        historyChangedWhileReloading = true
+        guard historyReloadTask == nil else { return }
+        historyReloadTask = Task {
+            defer { historyReloadTask = nil }
+            while historyWindowOpen && historyChangedWhileReloading {
+                // A completion during the request needs one newer snapshot.
+                historyChangedWhileReloading = false
+                await reloadOpenHistory()
+            }
+        }
     }
 
     private func reloadOpenHistory() async {

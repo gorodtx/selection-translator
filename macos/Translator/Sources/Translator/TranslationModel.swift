@@ -10,6 +10,7 @@ final class TranslationModel {
     let app: AppModel
     private let client: IPCClient
     private var ready: CheckedContinuation<Void, Error>?
+    private var connectionError: IPCError?
     private(set) var isClosed = false
     private var lastEventRequestId = 0
     private var pendingNotice: NotificationEvent?
@@ -51,22 +52,33 @@ final class TranslationModel {
     }
 
     private func connectionChanged(_ status: IPCClient.ConnectionState) {
-        guard let ready else { return }
         switch status {
         case .connected:
+            let waiting = ready
             self.ready = nil
-            ready.resume()
+            waiting?.resume()
         case let .failed(message):
-            self.ready = nil
             let code = message == BackendCompatibility.failureMessage ? "incompatible" : "disconnected"
-            ready.resume(throwing: IPCError(code: code, message: message))
+            let error = IPCError(code: code, message: message)
+            connectionError = error
+            let waiting = ready
+            self.ready = nil
+            waiting?.resume(throwing: error)
         case .idle, .connecting:
             break
         }
     }
 
+    /// Begin the scoped handshake on the socket thread while AppKit builds the panel.
+    func prepareConnection() {
+        guard !isClosed else { return }
+        client.start()
+    }
+
     private func connect() async throws {
         guard !isClosed else { throw CancellationError() }
+        if client.isConnected { return }
+        if let connectionError { throw connectionError }
         try await withCheckedThrowingContinuation { continuation in
             ready = continuation
             client.start()

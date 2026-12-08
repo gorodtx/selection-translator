@@ -20,9 +20,7 @@ enum WindowSnapshot {
 
     @discardableResult
     static func write(_ window: NSWindow, to url: URL) -> Bool {
-        // kCGWindowListOptionIncludingWindow, kCGWindowImageBoundsIgnoreFraming
-        guard let capture,
-              let image = capture(.null, 1 << 3, UInt32(window.windowNumber), 1 << 0)?.takeRetainedValue(),
+        guard let image = image(of: window),
               let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
         else {
             NSLog("[snapshot] could not capture window \(window.windowNumber)")
@@ -37,6 +35,11 @@ enum WindowSnapshot {
             return false
         }
     }
+
+    static func image(of window: NSWindow) -> CGImage? {
+        // kCGWindowListOptionIncludingWindow, kCGWindowImageBoundsIgnoreFraming
+        capture?(.null, 1 << 3, UInt32(window.windowNumber), 1 << 0)?.takeRetainedValue()
+    }
 }
 
 /// Drives the real app through a fixed set of scenes and writes one PNG per scene.
@@ -48,7 +51,7 @@ enum WindowSnapshot {
 ///
 /// - `TRANSLATOR_DEBUG_SNAPSHOT_TEXTS` — lookups to run, separated by `|`.
 /// - `TRANSLATOR_DEBUG_APPEARANCE` — `light`, `dark` or `both` (default).
-/// - `TRANSLATOR_DEBUG_SNAPSHOT_SCENES` — any of `popup,settings,history,anki,probes,compact` (compact is opt-in).
+/// - `TRANSLATOR_DEBUG_SNAPSHOT_SCENES` — any of `popup,settings,history,anki,probes,compact,popup-opening`.
 /// - `TRANSLATOR_DEBUG_COMPACT_REVEAL_FRAMES=1` — captures the live compact reveal into a fixed crop.
 /// - `TRANSLATOR_DEBUG_ANKI_TEXT` — the lookup the `anki` scene opens Add to Anki for.
 /// - `TRANSLATOR_DEBUG_ANKI_BROWSER_PID` — PID of a browser in a disposable test profile.
@@ -119,6 +122,9 @@ final class SnapshotRunner {
             await waitUntil(timeout: 20) { self.delegate?.model.isConnected == true }
             for (name, appearance) in appearances {
                 NSApp.appearance = NSAppearance(named: appearance)
+                if scenes.contains("popup-opening"), let delegate {
+                    await PopupOpeningProbe.run(delegate: delegate, appearance: name)
+                }
                 if scenes.contains("popup") { await popupScenes(appearance: name) }
                 if scenes.contains("compact") { await compactScene(appearance: name) }
                 if scenes.contains("screen-capture") { await screenCaptureScene(appearance: name) }
@@ -258,11 +264,13 @@ final class SnapshotRunner {
         NSApp.postEvent(Self.key(53, "\u{1B}", in: wordWindow ?? overlay), atStart: false)
         await waitUntil(timeout: 3) { delegate.snapshotScreenCaptureTranslationCount == 2 }
         let closedLatestFirst = multilineWindow?.isVisible == false && phraseWindow?.isVisible == true
-        let focusRestored = overlay.isKeyWindow && [wordWindow, phraseWindow].allSatisfy {
+        let keptOrder = [wordWindow, phraseWindow].allSatisfy {
             guard let window = $0 else { return false }
             return Self.screenCaptureWindow(window, isAbove: overlay)
         }
-        NSLog("PROBE screen-capture-%@-layer-restore %@", appearance, focusRestored ? "PASS" : "FAIL")
+        NSLog("PROBE screen-capture-%@-layer-restore %@ key=%d order=%d appActive=%d",
+              appearance, overlay.isKeyWindow && keptOrder ? "PASS" : "FAIL",
+              overlay.isKeyWindow ? 1 : 0, keptOrder ? 1 : 0, NSApp.isActive ? 1 : 0)
         if let button = overlay.contentView?.subviews.compactMap({ $0 as? NSButton }).first {
             Self.postClick(at: button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil),
                            count: 1, in: overlay)

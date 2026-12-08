@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
 import time
+from typing import Final
 from urllib.parse import quote_plus
 
 from translate_logic.shared.example_selection import rank_diverse_examples
@@ -29,6 +32,10 @@ from translate_logic.shared.translation import clean_translations
 CAMBRIDGE_BASE_URL = "https://dictionary.cambridge.org"
 CAMBRIDGE_SEARCH_URL = f"{CAMBRIDGE_BASE_URL}/search/direct/"
 CAMBRIDGE_RUSSIAN_LANG = "ru"
+_THREADED_PARSE_MIN_CHARS: Final[int] = 32 * 1024
+_PARSE_EXECUTOR: Final[ThreadPoolExecutor] = ThreadPoolExecutor(
+    max_workers=2, thread_name_prefix="translator-cambridge"
+)
 
 
 class CambridgeDataset(Enum):
@@ -73,7 +80,12 @@ def build_cambridge_urls(query: str) -> CambridgeUrls:
     )
 
 
-async def translate_cambridge(text: str, fetcher: AsyncFetcher) -> CambridgeResult:
+async def translate_cambridge(
+    text: str,
+    fetcher: AsyncFetcher,
+    *,
+    on_bilingual: Callable[[list[str]], None] | None = None,
+) -> CambridgeResult:
     queries = _build_cambridge_queries(text)
     if not queries:
         return CambridgeResult(
@@ -87,31 +99,28 @@ async def translate_cambridge(text: str, fetcher: AsyncFetcher) -> CambridgeResu
     failed = False
     for query in queries:
         urls = build_cambridge_urls(query)
-        english_page, russian_page = await asyncio.gather(
-            _try_fetch(fetcher, urls.english),
-            _try_fetch(fetcher, urls.english_russian),
+        english_task = asyncio.create_task(_load_page(fetcher, urls.english))
+        russian_task = asyncio.create_task(
+            _load_page(
+                fetcher,
+                urls.english_russian,
+                translation_lang=CAMBRIDGE_RUSSIAN_LANG,
+                on_translations=on_bilingual,
+            )
         )
-        failed = failed or english_page.failed or russian_page.failed
-        english_html, russian_html = english_page.html, russian_page.html
-
-        if english_html is None and russian_html is None:
-            continue
-
         try:
-            english_data = (
-                parse_cambridge_page(english_html)
-                if english_html is not None
-                else _empty_page_data()
-            )
-            russian_data = (
-                parse_cambridge_page(
-                    russian_html, translation_lang=CAMBRIDGE_RUSSIAN_LANG
-                )
-                if russian_html is not None
-                else _empty_page_data()
-            )
-        except Exception:
-            failed = True
+            (
+                (english_data, english_failed),
+                (russian_data, russian_failed),
+            ) = await asyncio.gather(english_task, russian_task)
+        finally:
+            # gather propagates a child error without cancelling its sibling.
+            for task in (english_task, russian_task):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(english_task, russian_task, return_exceptions=True)
+        failed = failed or english_failed or russian_failed
+        if english_data is None or russian_data is None:
             continue
 
         translations = russian_data.translations or english_data.translations
@@ -145,6 +154,32 @@ async def translate_cambridge(text: str, fetcher: AsyncFetcher) -> CambridgeResu
         definitions_en=[],
         failed=failed,
     )
+
+
+async def _load_page(
+    fetcher: AsyncFetcher,
+    url: str,
+    *,
+    translation_lang: str | None = None,
+    on_translations: Callable[[list[str]], None] | None = None,
+) -> tuple[CambridgePageData | None, bool]:
+    page = await _try_fetch(fetcher, url)
+    if page.html is None:
+        return _empty_page_data(), page.failed
+    try:
+        if len(page.html) < _THREADED_PARSE_MIN_CHARS:
+            data = parse_cambridge_page(page.html, translation_lang=translation_lang)
+        else:
+            # Parsing is pure. A cancelled wait can discard its result while the
+            # fixed-size pool finishes any parse that has already started.
+            data = await asyncio.get_running_loop().run_in_executor(
+                _PARSE_EXECUTOR, parse_cambridge_page, page.html, translation_lang
+            )
+    except Exception:
+        return None, True
+    if on_translations is not None and data.translations:
+        on_translations(data.translations)
+    return data, page.failed
 
 
 async def _try_fetch(fetcher: AsyncFetcher, url: str) -> _FetchedPage:

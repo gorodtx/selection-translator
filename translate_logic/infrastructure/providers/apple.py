@@ -10,6 +10,7 @@ structured senses, IPA and EN→RU example pairs.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
 import logging
@@ -424,32 +425,43 @@ async def lookup(
     translate_timeout: float = DEFAULT_TRANSLATE_TIMEOUT_S,
     allow_dictionary: bool = True,
     allow_translation: bool = True,
+    on_update: Callable[[AppleLookup], None] | None = None,
 ) -> AppleLookup:
     """A disabled engine is not asked at all, not asked and discarded."""
     helper = get_helper()
     if helper is None or not (allow_dictionary or allow_translation):
         return AppleLookup(definition=None, machine_translation=None)
-    define_task = (
-        asyncio.create_task(_safe_define(helper, lookup_text, timeout=define_timeout))
-        if allow_dictionary
-        else None
-    )
-    translate_task = (
-        asyncio.create_task(
-            _safe_translate(
-                helper,
-                text,
-                source=source_lang,
-                target=target_lang,
-                timeout=translate_timeout,
-            )
+
+    async def define() -> AppleDefinition | None:
+        definition = await _safe_define(helper, lookup_text, timeout=define_timeout)
+        if definition is not None and on_update is not None:
+            on_update(AppleLookup(definition, None))
+        return definition
+
+    async def translate() -> str | None:
+        translation = await _safe_translate(
+            helper,
+            text,
+            source=source_lang,
+            target=target_lang,
+            timeout=translate_timeout,
         )
-        if allow_translation
-        else None
-    )
-    definition = await define_task if define_task is not None else None
-    translation = await translate_task if translate_task is not None else None
-    return AppleLookup(definition=definition, machine_translation=translation)
+        if translation is not None and on_update is not None:
+            on_update(AppleLookup(None, translation))
+        return translation
+
+    define_task = asyncio.create_task(define()) if allow_dictionary else None
+    translate_task = asyncio.create_task(translate()) if allow_translation else None
+    tasks = [task for task in (define_task, translate_task) if task is not None]
+    try:
+        definition = await define_task if define_task is not None else None
+        translation = await translate_task if translate_task is not None else None
+        return AppleLookup(definition=definition, machine_translation=translation)
+    finally:
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def refresh_status(

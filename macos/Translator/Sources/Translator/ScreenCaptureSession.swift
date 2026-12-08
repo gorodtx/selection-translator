@@ -113,7 +113,7 @@ final class ScreenCaptureSession {
     func translationDidClose(_ id: Int) {
         guard translationIDs.contains(id) else { return }
         translationIDs.removeAll { $0 == id }
-        overlay?.restoreFocus()
+        overlay?.restoreFocus(keepingBelow: translationIDs.compactMap(translationWindow))
     }
 
     func escape() {

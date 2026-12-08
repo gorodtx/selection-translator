@@ -195,12 +195,10 @@ class BackendApi:
                 if window is None:
                     peer.receives_broadcast = False
                     window = self._session.for_window(peer.emit)
-                response = await self._ping()
-                response["capabilities"] = {
-                    "history_persistence": True,
-                    "window_session": True,
-                }
-                return response
+                return await self._ping(
+                    identity_only=request.params.get("identity_only") is True,
+                    window_session=True,
+                )
             if peer.receives_broadcast:
                 return await self.handle(request)
             if request.method == Method.CLOSE:
@@ -259,7 +257,7 @@ class BackendApi:
             else self._session
         )
         if method is Method.PING:
-            return await self._ping()
+            return await self._ping(identity_only=params.get("identity_only") is True)
         if method is Method.TRANSLATE:
             return _snapshot_json(session.translate(get_str(params, "text")))
         if method is Method.CANCEL or method is Method.CLOSE:
@@ -389,20 +387,29 @@ class BackendApi:
             self._refresh_engines()
         return engines
 
-    async def _ping(self) -> JsonObject:
-        engines = self._engines()
-        if engines.get("stale") is True:
-            engines = await self._fresher_engines(engines)
-        return {
+    async def _ping(
+        self, *, identity_only: bool, window_session: bool = False
+    ) -> JsonObject:
+        capabilities: JsonObject = {"history_persistence": True}
+        if window_session:
+            capabilities["window_session"] = True
+        reply: JsonObject = {
             "version": BACKEND_VERSION,
             "protocol": PROTOCOL_VERSION,
-            "capabilities": {"history_persistence": True},
+            "capabilities": capabilities,
             "pid": os.getpid(),
             "platform": sys.platform,
             "socket": str(self._socket_path),
-            "db": await asyncio.to_thread(db_status),
-            "engines": engines,
         }
+        # The transport validates identity before it sends its first request.
+        # Only a full status request needs filesystem and on-device engine probes.
+        if not identity_only:
+            engines = self._engines()
+            if engines.get("stale") is True:
+                engines = await self._fresher_engines(engines)
+            reply["engines"] = engines
+            reply["db"] = await asyncio.to_thread(db_status)
+        return reply
 
     async def _await_reply[T](
         self,

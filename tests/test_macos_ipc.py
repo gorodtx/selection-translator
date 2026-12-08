@@ -579,6 +579,14 @@ def test_backend_api_ping_waits_for_the_first_engine_probe(tmp_path: Path) -> No
             refresh_engines=lambda: None,
             refresh_engines_async=refresh_async,
         )
+        identity = await api.handle(
+            Request(id=0, method="ping", params={"identity_only": True})
+        )
+        assert awaited == 0
+        assert identity["protocol"] == 1
+        assert identity["capabilities"] == {"history_persistence": True}
+        assert isinstance(identity["pid"], int) and identity["pid"] > 1
+        assert "engines" not in identity and "db" not in identity
         ping = await api.handle(Request(id=1, method="ping", params={}))
         assert ping["engines"] == probed
         assert awaited == 1
