@@ -16,9 +16,12 @@ from desktop_app.application.use_cases.translation_flow import TranslationFlow
 from desktop_app.application.use_cases.translation_executor import PreparedTranslation
 from desktop_app.application.view_state import TranslationPresenter
 from desktop_app.config import AnkiConfig, AnkiFieldMap, AppConfig, LanguageConfig
-from desktop_app.presentation.controllers import translation_controller as controller_module
+from desktop_app.presentation.controllers import (
+    translation_controller as controller_module,
+)
 from translate_logic.application.pipeline import translate as pipeline
 from translate_logic.infrastructure.http.transport import (
+    AsyncFetcher,
     FetchStatusError,
     fetch_text_async,
     normalize_url_cache_key,
@@ -26,9 +29,17 @@ from translate_logic.infrastructure.http.transport import (
 from translate_logic.infrastructure.language_base.multi_provider import (
     MultiLanguageBaseProvider,
 )
+from translate_logic.infrastructure.providers import apple
 from translate_logic.infrastructure.providers.cambridge import CambridgeResult
 from translate_logic.infrastructure.providers.google import GoogleResult
-from translate_logic.models import Example, FieldValue, TranslationResult
+from translate_logic.models import (
+    Example,
+    FieldValue,
+    QueryLimit,
+    SourceToggles,
+    TranslationResult,
+)
+from translate_logic.shared.text import normalize_lookup_text
 
 
 def test_prepare_query_preserves_network_text_and_normalizes_lookup_text() -> None:
@@ -42,12 +53,89 @@ def test_prepare_query_preserves_network_text_and_normalizes_lookup_text() -> No
     )
 
 
-def test_prepare_query_rejects_non_english_noise() -> None:
-    outcome = prepare_query(" --- '' ", "en", "ru")
+@pytest.mark.parametrize("text", [" --- '' ", "это Ёж", "Ελληνικά", "Ⱎ", "\u0301"])
+def test_prepare_query_rejects_non_english_noise(text: str) -> None:
+    outcome = prepare_query(text, "en", "ru")
 
     assert outcome.error is QueryError.NO_ENGLISH
     assert outcome.network_text is None
     assert outcome.lookup_text is None
+
+
+@pytest.mark.parametrize(
+    ("text", "lookup"),
+    [
+        ("Å", "Å"),
+        ("é", "é"),
+        ("Ø", "Ø"),
+        ("e\N{COMBINING ACUTE ACCENT}", "é"),
+        ("q\N{COMBINING ACUTE ACCENT}u", "q\N{COMBINING ACUTE ACCENT}u"),
+        ("a-\N{COMBINING ACUTE ACCENT}b", "a- b"),
+        ("'café'  co-op,\tnaïve", "'café' co-op naïve"),
+        ("café\nэто résumé", "café résumé"),
+    ],
+)
+def test_prepare_query_accepts_unicode_latin_letters(text: str, lookup: str) -> None:
+    assert prepare_query(text, "en", "ru") == QueryOutcome(
+        display_text=text, network_text=text, lookup_text=lookup, error=None
+    )
+    assert normalize_lookup_text(lookup) == lookup
+    assert prepare_query(text, "ru", "en").error is QueryError.UNSUPPORTED_LANGUAGE
+
+
+def test_prepare_query_limits_raw_text_before_unicode_normalization() -> None:
+    text = "a" * (QueryLimit.MAX_CHARS.value - 1) + "e"
+    assert prepare_query(text + "\u0301", "en", "ru") == QueryOutcome(
+        display_text=text, network_text=text, lookup_text=text, error=None
+    )
+
+
+@pytest.mark.parametrize("use_apple", [False, True])
+@pytest.mark.parametrize("text", ["Å", "é", "Ø", "e\N{COMBINING ACUTE ACCENT}"])
+def test_translate_async_passes_unicode_latin_text_to_provider(
+    monkeypatch: pytest.MonkeyPatch, text: str, use_apple: bool
+) -> None:
+    calls: list[tuple[str, str, str, str | None]] = []
+
+    async def google(
+        text: str, source_lang: str, target_lang: str, _fetcher: AsyncFetcher
+    ) -> GoogleResult:
+        calls.append((text, source_lang, target_lang, None))
+        return GoogleResult(translations=["перевод"], definitions_en=[])
+
+    async def apple_lookup(
+        *,
+        text: str,
+        lookup_text: str,
+        source_lang: str,
+        target_lang: str,
+        **_flags: bool,
+    ) -> apple.AppleLookup:
+        calls.append((text, source_lang, target_lang, lookup_text))
+        return apple.AppleLookup(None, "перевод")
+
+    monkeypatch.setattr(apple, "is_available", lambda: True)
+    monkeypatch.setattr(apple, "lookup", apple_lookup)
+    monkeypatch.setattr(pipeline, "translate_google", google)
+    result = asyncio.run(
+        pipeline.translate_async(
+            text,
+            lookup_text=text,
+            fetcher=_unused_fetcher,
+            sources=SourceToggles(
+                google=not use_apple,
+                cambridge=False,
+                apple_dictionary=False,
+                apple_translation=use_apple,
+                offline_examples=False,
+                definitions_pack=False,
+            ),
+        )
+    )
+
+    expected_lookup = normalize_lookup_text(text) if use_apple else None
+    assert calls == [(text, "en", "ru", expected_lookup)]
+    assert result.translation_ru.text == "перевод"
 
 
 def test_multi_language_base_provider_tops_up_from_fallback() -> None:
@@ -125,9 +213,7 @@ def test_translate_async_emits_partial_before_slow_offline_enrichment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     partial_times: list[float] = []
-    language_base = _SlowLanguageBase(
-        [Example("This is a slow example sentence.")]
-    )
+    language_base = _SlowLanguageBase([Example("This is a slow example sentence.")])
     definitions_base = _SlowDefinitionsBase(["slow definition"])
 
     async def fake_google(
@@ -350,7 +436,9 @@ class _FakeTranslator:
 
 
 class _FakeHistory:
-    def add(self, text: str, lookup_text: str, result: TranslationResult) -> HistoryItem:
+    def add(
+        self, text: str, lookup_text: str, result: TranslationResult
+    ) -> HistoryItem:
         del text, lookup_text, result
         raise AssertionError("history.add should not be called in this test")
 
@@ -539,7 +627,15 @@ class _ControllerExecutor:
         on_complete: Any,
         on_error: Any,
     ) -> Future[TranslationResult]:
-        del display_text, network_text, lookup_text, on_start, on_partial, on_complete, on_error
+        del (
+            display_text,
+            network_text,
+            lookup_text,
+            on_start,
+            on_partial,
+            on_complete,
+            on_error,
+        )
         raise AssertionError("run should not be called in this test")
 
 

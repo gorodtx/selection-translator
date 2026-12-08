@@ -2,12 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-import re
 
 from translate_logic.models import QueryLimit
 from translate_logic.shared.text import normalize_lookup_text
-
-ENGLISH_RE = re.compile(r"[A-Za-z]")
 
 
 class QueryError(Enum):
@@ -35,7 +32,7 @@ def prepare_query(raw_text: str, source_lang: str, target_lang: str) -> QueryOut
     display_text = raw_text[: QueryLimit.MAX_CHARS.value].strip()
     network_text = display_text
     lookup_text = normalize_lookup_text(display_text)
-    if not lookup_text or not ENGLISH_RE.search(lookup_text):
+    if not any(character.isalpha() for character in lookup_text):
         return QueryOutcome(
             display_text=display_text,
             network_text=None,

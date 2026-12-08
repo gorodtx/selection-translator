@@ -2,7 +2,7 @@ import Testing
 @testable import TranslatorCore
 
 struct CompactTranslationTests {
-    @Test func capsReadableContentAcrossBothTranslationSources() {
+    @Test func keepsRankedTranslationsWithoutAppendingDictionaryRows() {
         let state = ViewState(
             original: "bank",
             translationRaw: "берег; банк; БАНК",
@@ -19,9 +19,9 @@ struct CompactTranslationTests {
 
         let preview = CompactTranslation(state)
 
-        #expect(preview.translations == ["берег", "банк", "насыпь"])
+        #expect(preview.translations == ["берег", "банк"])
         #expect(preview.example == "A river bank.")
-        #expect(preview.remainder == "отмель\nAn organization that keeps money.")
+        #expect(preview.remainder == "An organization that keeps money.\nShe works at a bank.")
     }
 
     @Test func handlesAnEchoAndDictionaryExamplesFromAnOlderPayload() {

@@ -88,6 +88,7 @@ class BackendSession:
         emit: Emit,
         save_config: Callable[[AppConfig], None],
         translation_users: dict[Future[TranslationResult], int] | None = None,
+        settings_flow: SettingsFlow | None = None,
     ) -> None:
         self._services = services
         self._config = config
@@ -103,14 +104,6 @@ class BackendSession:
         self._anki = AnkiUpsertCoordinator(
             anki_flow=services.anki_flow, dispatch=dispatch
         )
-        self._settings = SettingsFlow(
-            config=config,
-            runtime=services.runtime,
-            anki_flow=services.anki_flow,
-            on_save=self._on_settings_saved,
-            dispatch=dispatch,
-            on_reachability=self._set_anki_available_flag,
-        )
         self._state = TranslationState()
         self._presenter = TranslationPresenter()
         self._translation_future: Future[TranslationResult] | None = None
@@ -120,6 +113,18 @@ class BackendSession:
         self._examples_future: Future[ExampleRefreshResult] | None = None
         self._pending_preview: tuple[AnkiUpsertPreview, AnkiConfig] | None = None
         self._anki_available = True
+        self._settings = (
+            settings_flow
+            if settings_flow is not None
+            else SettingsFlow(
+                config=config,
+                runtime=services.runtime,
+                anki_flow=services.anki_flow,
+                on_save=self._on_settings_saved,
+                dispatch=dispatch,
+                on_reachability=self._set_anki_available_flag,
+            )
+        )
 
     def for_window(self, emit: Emit) -> BackendSession:
         return BackendSession(
@@ -129,6 +134,9 @@ class BackendSession:
             emit=emit,
             save_config=self._save_config,
             translation_users=self._translation_users,
+            # The daemon routes global settings and status to the root session.
+            # Creating another flow here would start an Anki probe at every ping.
+            settings_flow=self._settings,
         )
 
     def use_config(self, config: AppConfig) -> None:
@@ -167,6 +175,7 @@ class BackendSession:
             # the cause instead of starting work that cannot produce anything.
             self.cancel()
             self._state.request.next_id()
+            self._state.memory.reset()
             self._presenter.begin(prepared.display_text)
             self._presenter.mark_error()
             self._notify(notify_messages.no_sources_enabled())
@@ -175,6 +184,10 @@ class BackendSession:
         if self._state.memory.can_reuse(
             prepared.display_text, loading=self._presenter.state.loading
         ):
+            if not self._state.request.is_active(self._state.request.current_id):
+                # Cancellation preserves the finished result for reuse. Give its
+                # new request an active ID so follow-up callbacks can be applied.
+                self._state.request.next_id()
             self._presenter.reset_original(prepared.display_text)
             if self._state.memory.result is not None:
                 self._apply_current_result()

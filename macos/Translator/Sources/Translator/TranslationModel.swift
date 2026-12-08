@@ -73,7 +73,7 @@ final class TranslationModel {
     }
 
     func translate(_ text: String) async {
-        Task { await app.refreshAnkiStatus() }
+        Task { await app.refreshAnkiStatusForTranslation() }
         do {
             try await connect()
             guard !isClosed else { return }
@@ -92,7 +92,7 @@ final class TranslationModel {
             IPCMethod.historySelect, params: ["entry_id": entryId], as: TranslateResponse.self
         )
         apply(response)
-        Task { await app.refreshAnkiStatus() }
+        Task { await app.refreshAnkiStatusForTranslation() }
     }
 
     private func apply(_ response: TranslateResponse) {

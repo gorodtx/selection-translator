@@ -122,6 +122,13 @@ popover. The Services entry is the closest equivalent that actually works.
 Смена фокуса сама по себе оставляет окна открытыми. Закрыть окно можно кнопкой
 в заголовке, Escape или ⌘W, когда оно принимает клавиатурный ввод.
 
+В полном окне варианты перевода показаны одним блоком. Определения и примеры
+сразу доступны ниже. После закрытия окна горячая клавиша без выделенного текста
+открывает краткий просмотр последнего перевода. Кнопка Show Full Translation
+или повторное нажатие горячей клавиши раскрывает его в том же окне. Add to Anki
+даёт выбрать любые варианты перевода из результата, в том числе из краткого
+просмотра.
+
 У окна свой экземпляр `TranslationModel` и отдельное соединение к общему
 сокету. Клиент запрашивает оконную сессию через `ping` с
 `window_session: true`. События и ответы передаются по её соединению,
@@ -132,16 +139,16 @@ popover. The Services entry is the closest equivalent that actually works.
 
 ## Design notes
 
-Everything is a spring, because everything can be interrupted: a partial result lands while
-the panel is still animating in, and the user can dismiss it mid-flight. Fixed-duration
-transitions would have to finish first.
+Окно можно закрыть во время анимации. При раскрытии компактной карточки AppKit
+увеличивает окно, а SwiftUI по текущей высоте вычисляет прозрачность размытого
+слоя и порядок появления деталей. При Reduce Motion карточка меняет размер
+сразу, содержимое коротко затухает и проявляется.
 
 - `Motion` holds the tokens. Critically damped (`dampingFraction: 1.0`) by default;
   a little overshoot only for the popup's arrival, which follows a physical gesture.
-- `GlassSurface` is the one place that decides between Liquid Glass and an opaque
-  material. Under Reduce Transparency it swaps to `.background` plus a hairline border,
-  so nothing depends on translucency for legibility. Inner sections never stack a second
-  translucent layer; they use a low-opacity fill.
+- Оболочка попапа использует `NSGlassEffectView`. В компактной карточке
+  маска усиливает размытие книзу. При Reduce Transparency слой размытия
+  скрыт, кнопка раскрытия остаётся читаемой.
 - Reduce Motion shortens every animation to a cross-fade rather than removing feedback.
 - The popup is a `.nonactivatingPanel`, so the user's app stays frontmost and their
   selection stays selected while they read the translation.

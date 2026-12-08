@@ -66,11 +66,63 @@ def _sense(index: int, label: str, translation: str, examples: list[Json]) -> Js
 
 
 TRANSLATIONS: dict[str, Entry] = {
+    "who": Entry(
+        translation=(
+            "кто?; который; кто; какой; ВОЗ (Всемирная организация здравоохранения); "
+            "тот человек, о котором идёт речь; те люди, о которых идёт речь"
+        ),
+        definitions=[
+            "Used to ask about a person.",
+            "Used to refer to a particular person.",
+        ],
+        examples=["Who called?", "I know the woman who called."],
+        apple={
+            "headword": "who",
+            "ipa_uk": "huː",
+            "ipa_us": "hu",
+            "entries": [
+                {
+                    "pos": "pronoun",
+                    "senses": [
+                        _sense(
+                            1,
+                            "interrog",
+                            "кто",
+                            [{"en": "Who called?", "ru": "Кто звони́л?"}],
+                        ),
+                        _sense(
+                            2, "rel", "кото́рый", [{"en": "Who is he?", "ru": "Кто он?"}]
+                        ),
+                    ],
+                },
+            ],
+        },
+    ),
+    "translator": Entry(
+        translation="переводчик; конвертор; переводческий; переводчица",
+        definitions=["A person who translates from one language into another."],
+        examples=[
+            "Main Translator: sample credits",
+            "She works as a translator.",
+            "The translator helped them understand each other.",
+        ],
+        apple={
+            "headword": "translator",
+            "ipa_uk": "tranzˈleɪtə",
+            "ipa_us": "trænzˌleɪdər",
+            "entries": [
+                {
+                    "pos": "noun",
+                    "senses": [_sense(1, "", "перево́дчик (m) / перево́дчица (fem)", [])],
+                }
+            ],
+        },
+    ),
     "bank": Entry(
         translation="берег; банк; насыпь",
         definitions=[
             "the land alongside a river or lake",
-            "a financial establishment that keeps money for customers",
+            "A bank is a financial establishment that keeps money for customers.",
         ],
         examples=["We sat on the river bank.", "She works at a bank downtown."],
         apple={

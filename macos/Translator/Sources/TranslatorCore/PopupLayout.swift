@@ -118,10 +118,7 @@ public enum PopupContent {
     /// An engine that knows nothing about the text echoes it back as the "translation";
     /// that is no result, and the panel says so instead of repeating the query.
     public static func hasResult(_ state: ViewState) -> Bool {
-        let hasEntries = !(state.apple?.groupedEntries.isEmpty ?? true)
-        if hasEntries || !state.definitionsItems.isEmpty || !state.examples.isEmpty { return true }
-        guard state.hasTranslation else { return false }
-        return normalized(state.translationText) != normalized(state.originalText)
+        !PopupResult(state).isEmpty
     }
 
     /// The translation split into the alternatives the engines gave.
@@ -143,9 +140,30 @@ public enum PopupContent {
         }
         return parts
     }
+}
 
-    private static func normalized(_ text: String) -> String {
-        text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters)).lowercased()
+/// Matches the lookup text on word boundaries while keeping the source spelling intact.
+public struct PopupTermMatch {
+    private let pattern: NSRegularExpression?
+
+    public init(_ term: String) {
+        let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            pattern = nil
+            return
+        }
+        let literal = NSRegularExpression.escapedPattern(for: trimmed)
+        let wordCharacters = #"[\p{L}\p{M}\p{N}_]"#
+        pattern = try? NSRegularExpression(
+            pattern: "(?<!\(wordCharacters))\(literal)(?!\(wordCharacters))",
+            options: .caseInsensitive
+        )
+    }
+
+    public func ranges(in text: String) -> [Range<String.Index>] {
+        guard let pattern else { return [] }
+        let bounds = NSRange(text.startIndex..., in: text)
+        return pattern.matches(in: text, range: bounds).compactMap { Range($0.range, in: text) }
     }
 }
 
@@ -244,22 +262,14 @@ public enum PopupSpeech {
     /// lookup failed, or that nothing was found.
     public static func summary(for state: ViewState, error: String?) -> String {
         let query = state.originalText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard PopupContent.hasResult(state) else {
+        let result = PopupResult(state)
+        guard !result.isEmpty else {
             if let error, !error.isEmpty { return error }
             return "No translation for “\(query)”."
         }
-        let translation = PopupContent.translationParagraphs(state.translationText).first
-            ?? firstSense(state)
-            ?? state.definitionsItems.first
-            ?? ""
-        if translation.isEmpty { return query }
-        return PopupLayout.isSentence(query) ? translation : "\(query): \(translation)"
-    }
-
-    private static func firstSense(_ state: ViewState) -> String? {
-        for entry in state.apple?.groupedEntries ?? [] {
-            if let sense = entry.senses.first(where: { !$0.translation.isEmpty }) { return sense.translation }
-        }
-        return nil
+        let spokenTranslations = result.isSentence ? result.translations.prefix(1) : result.translations[...]
+        let details = result.definitions.first ?? result.examples.first?.en ?? ""
+        let spoken = spokenTranslations.isEmpty ? details : spokenTranslations.joined(separator: "; ")
+        return result.isSentence ? spoken : "\(query): \(spoken)"
     }
 }

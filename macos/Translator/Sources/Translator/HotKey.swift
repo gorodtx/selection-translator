@@ -13,32 +13,39 @@ final class HotKeyManager {
     private var hotKeyRef: EventHotKeyRef?
     private var combo: KeyCombo?
     private var action: (() -> Void)?
-    private let signature = OSType(0x54524E53) // 'TRNS'
+    private nonisolated static let translationSignature = OSType(0x54524E53) // 'TRNS'
+    private let hotKeyID: EventHotKeyID
+    private let registrationOptions: OptionBits
 
-    /// Registers `combo`; replaces any previous registration. Returns false when the
-    /// shortcut is already taken by another app.
+    init(signature: OSType = HotKeyManager.translationSignature) {
+        hotKeyID = EventHotKeyID(signature: signature, id: 1)
+        // Keep the existing translation shortcut non-exclusive. Screen capture
+        // requires a free chord so the capture never takes over another app's shortcut.
+        registrationOptions = signature == Self.translationSignature ? 0 : OptionBits(kEventHotKeyExclusive)
+    }
+
+    /// Registers `combo`, replacing any previous registration. Returns whether the
+    /// event handler and shortcut were both registered.
     @discardableResult
     func register(_ combo: KeyCombo, action: @escaping () -> Void) -> Bool {
         unregister()
-        self.combo = combo
-        self.action = action
+        if registrationOptions != 0, ShortcutAvailability.conflict(for: combo) != nil { return false }
         installHandlerIfNeeded()
+        guard handlerRef != nil else { return false }
 
         var reference: EventHotKeyRef?
-        let hotKeyID = EventHotKeyID(signature: signature, id: 1)
         let status = RegisterEventHotKey(
             combo.keyCode,
             combo.modifiers,
             hotKeyID,
             GetEventDispatcherTarget(),
-            0,
+            registrationOptions,
             &reference
         )
-        guard status == noErr, let reference else {
-            self.combo = nil
-            return false
-        }
+        guard status == noErr, let reference else { return false }
         hotKeyRef = reference
+        self.combo = combo
+        self.action = action
         return true
     }
 
@@ -48,6 +55,7 @@ final class HotKeyManager {
             self.hotKeyRef = nil
         }
         combo = nil
+        action = nil
     }
 
     var current: KeyCombo? { combo }
@@ -70,10 +78,15 @@ final class HotKeyManager {
                     nil,
                     &pressedID
                 )
-                guard status == noErr else { return status }
+                guard status == noErr else { return OSStatus(eventNotHandledErr) }
                 let manager = Unmanaged<HotKeyManager>.fromOpaque(userData).takeUnretainedValue()
-                MainActor.assumeIsolated { manager.action?() }
-                return noErr
+                return MainActor.assumeIsolated {
+                    guard pressedID.signature == manager.hotKeyID.signature,
+                          pressedID.id == manager.hotKeyID.id,
+                          let action = manager.action else { return OSStatus(eventNotHandledErr) }
+                    action()
+                    return noErr
+                }
             },
             1,
             &spec,
@@ -95,7 +108,7 @@ final class HotKeyManager {
 enum ShortcutAvailability {
     static func conflict(for combo: KeyCombo) -> ShortcutConflict? {
         combo.conflict(
-            menuItems: menuItems(in: NSApp.mainMenu) + popupCommands,
+            menuItems: menuItems(in: NSApp?.mainMenu) + popupCommands,
             systemHotKeys: systemHotKeys()
         )
     }

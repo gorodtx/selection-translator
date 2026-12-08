@@ -11,7 +11,7 @@ import TranslatorCore
 struct TranslationPopupView: View {
     @Bindable var model: TranslationModel
     var chrome: PopupChrome
-    var onNaturalHeight: (CGFloat) -> Void
+    var onNaturalHeight: (CGFloat, Bool, Int) -> Void
     /// A footer row was clicked or its shortcut pressed; the panel controller runs it.
     var onActivate: (PopupFooterRow) -> Void
     var onExpand: () -> Void
@@ -23,34 +23,31 @@ struct TranslationPopupView: View {
     @State private var scrolled = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            measured(\.header) { header }
-                .overlay(alignment: .bottom) {
-                    if scrolled {
-                        Divider().padding(.horizontal, PopupMetrics.rowInset + PopupMetrics.separatorInset)
+        GeometryReader { geometry in
+            let progress = chrome.progress(at: geometry.size.height)
+            VStack(alignment: .leading, spacing: 0) {
+                measured(\.header) { header }
+                    .overlay(alignment: .bottom) {
+                        if scrolled {
+                            Divider().padding(.horizontal, PopupMetrics.rowInset + PopupMetrics.separatorInset)
+                        }
                     }
+                ScrollView(.vertical) {
+                    measured(\.body) { content(progress: progress) }
                 }
-            ScrollView(.vertical) {
-                measured(\.body) { content }
+                .scrollBounceBehavior(.basedOnSize)
+                .scrollIndicators(.never)
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.contentOffset.y + geometry.contentInsets.top > 0.5
+                } action: { _, isScrolled in
+                    scrolled = isScrolled
+                }
+                // A new lookup starts at the top, not where the last one was scrolled to.
+                .id(query)
+                bottom(progress: progress)
             }
-            .scrollBounceBehavior(.basedOnSize)
-            // Only a capped body scrolls; otherwise an indicator would flash while the
-            // panel grows into its height.
-            .scrollIndicators(chrome.bodyScrolls ? .automatic : .never)
-            .onScrollGeometryChange(for: Bool.self) { geometry in
-                geometry.contentOffset.y + geometry.contentInsets.top > 0.5
-            } action: { _, isScrolled in
-                scrolled = isScrolled
-            }
-            .contentMargins(.vertical, PopupMetrics.indicatorInset, for: .scrollIndicators)
-            // A new lookup starts at the top, not where the last one was scrolled to.
-            .id(query)
-            measured(\.bottom) { bottom }
+            .frame(width: geometry.size.width, height: geometry.size.height, alignment: .top)
         }
-        // Exactly the panel's size, top-anchored. Between new content and the frame change
-        // that follows it on the next turn, content taller than the panel must hang from
-        // the header, not be centred on the old frame.
-        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity, alignment: .top)
         .clipped()
         // The bare background moves the panel; text on top of it selects instead.
         .background { WindowDragArea() }
@@ -67,14 +64,29 @@ struct TranslationPopupView: View {
         _ part: ReferenceWritableKeyPath<HeightParts, CGFloat>,
         @ViewBuilder _ content: () -> some View
     ) -> some View {
-        VStack(alignment: .leading, spacing: 0) { content() }
+        let isBody = part == \HeightParts.body
+        let compact = isBody && chrome.isCompact
+        let showing = chrome.showCount
+        return VStack(alignment: .leading, spacing: 0) { content() }
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                guard abs(parts[keyPath: part] - height) > 0.25 else { return }
-                parts[keyPath: part] = height
-                onNaturalHeight(parts.total)
+            .onGeometryChange(for: HeightSample.self) {
+                HeightSample(height: $0.size.height, compact: compact, showing: showing)
+            } action: { sample in
+                guard sample.showing == chrome.showCount else { return }
+                let modeChanged = isBody && parts.bodyIsCompact != sample.compact
+                guard modeChanged || abs(parts[keyPath: part] - sample.height) > 0.25 else { return }
+                parts[keyPath: part] = sample.height
+                if isBody {
+                    parts.bodyIsCompact = sample.compact
+                    if sample.compact { parts.compactBody = sample.height }
+                }
+                let footerInset = showsFooter ? PopupMetrics.rowInset : 0
+                let historyHeight = showsFooter && parts.bodyIsCompact ? PopupMetrics.rowHeight : 0
+                onNaturalHeight(parts.total + footerInset + historyHeight, parts.bodyIsCompact, sample.showing)
             }
+            // A full result can measure the same height as a short compact result.
+            .id(compact)
     }
 
     // MARK: - State
@@ -84,6 +96,7 @@ struct TranslationPopupView: View {
     private var isSentence: Bool { PopupLayout.isSentence(query) }
 
     private var hasResult: Bool { PopupContent.hasResult(state) }
+    private var showsFooter: Bool { !announcing && hasResult }
 
     /// A finished lookup that found nothing (as opposed to an announcement, which has no query).
     private var isNoResult: Bool { !query.isEmpty && !state.loading && !hasResult }
@@ -97,35 +110,26 @@ struct TranslationPopupView: View {
     @ViewBuilder
     private var header: some View {
         if !announcing, !query.isEmpty {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    if isSentence {
-                        Text(query)
-                            .font(.body)
-                            .popupSecondaryText()
-                            .lineLimit(4)
-                            .truncationMode(.tail)
-                            .textSelection(.enabled)
-                    } else {
-                        Text(query)
-                            .font(.title2.weight(.semibold))
-                            .lineLimit(2)
-                            .textSelection(.enabled)
-                    }
-                    Spacer(minLength: 0)
-                    if state.loading {
-                        ProgressView()
-                            .controlSize(.small)
-                            // Sit on the first line, centred on its x-height.
-                            .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
-                            .accessibilityLabel("Translating")
-                    }
-                }
-                if let pronunciation {
-                    Text(pronunciation)
-                        .font(.callout)
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                if isSentence {
+                    Text(query)
+                        .font(PopupTypography.body)
                         .popupSecondaryText()
+                        .lineLimit(4)
+                        .truncationMode(.tail)
                         .textSelection(.enabled)
+                } else {
+                    Text(query)
+                        .font(PopupTypography.headword.weight(.semibold))
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                }
+                Spacer(minLength: 0)
+                if state.loading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+                        .accessibilityLabel("Translating")
                 }
             }
             .padding(.trailing, 30)
@@ -146,62 +150,25 @@ struct TranslationPopupView: View {
         }
     }
 
-    private var pronunciation: String? {
-        guard !isSentence, let apple = state.apple else { return nil }
-        var parts: [String] = []
-        if !apple.ipaUk.isEmpty { parts.append("BrE \(apple.ipaUk)") }
-        if !apple.ipaUs.isEmpty { parts.append("AmE \(apple.ipaUs)") }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
-    }
-
     // MARK: - Body
 
     @ViewBuilder
-    private var content: some View {
+    private func content(progress: Double) -> some View {
         if announcing {
             EmptyView()
         } else if hasResult, chrome.isCompact {
             compactContent
+        } else if hasResult, chrome.revealProgress != nil {
+            resultContent(PopupResult(state))
+                .mask { revealDetailMask(progress: progress) }
+                .overlay(alignment: .top) {
+                    compactContent
+                        .opacity(max(0, 1 - progress / 0.55))
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
         } else if hasResult {
-            VStack(alignment: .leading, spacing: 0) {
-                if state.hasTranslation {
-                    let paragraphs = PopupContent.translationParagraphs(state.translationText)
-                    if let main = paragraphs.first {
-                        Text(main)
-                            .font(.title3)
-                            .foregroundStyle(.primary)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    // A sentence's alternatives, labelled: unlabelled they read as the
-                    // source text again, or as the rest of the translation.
-                    if paragraphs.count > 1 {
-                        SectionHeader("Other Translations", first: false)
-                        VStack(alignment: .leading, spacing: PopupMetrics.rowGap) {
-                            ForEach(Array(paragraphs.dropFirst().enumerated()), id: \.offset) { _, paragraph in
-                                Text(paragraph)
-                                    .font(.body)
-                                    .foregroundStyle(.primary)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
-                        }
-                    }
-                }
-                if let apple = state.apple, !apple.groupedEntries.isEmpty {
-                    SectionHeader("Dictionary", first: !state.hasTranslation)
-                    dictionary(apple)
-                }
-                if !state.definitionsItems.isEmpty {
-                    SectionHeader("Definitions", first: !state.hasTranslation && !(state.apple?.groupedEntries.isEmpty == false))
-                    definitions
-                }
-                if !state.examples.isEmpty {
-                    SectionHeader("Examples", first: false)
-                    examples
-                }
-            }
-            .textSelection(.enabled)
-            .padding(.horizontal, PopupMetrics.textInset)
-            .padding(.bottom, 12)
+            resultContent(PopupResult(state))
         } else if isNoResult {
             if let error = model.lastError {
                 // A fault, not an empty result: it carries its status symbol, as the
@@ -212,7 +179,7 @@ struct TranslationPopupView: View {
                     .padding(.bottom, 12)
             } else {
                 Text("No translation for “\(query)”.")
-                    .font(.body)
+                    .font(PopupTypography.body)
                     .popupSecondaryText()
                     .textSelection(.enabled)
                     .padding(.horizontal, PopupMetrics.textInset)
@@ -221,104 +188,98 @@ struct TranslationPopupView: View {
         }
     }
 
+    private func revealDetailMask(progress: Double) -> some View {
+        GeometryReader { geometry in
+            // Detail below the outgoing preview becomes visible first. The text at the
+            // top fades in after the preview has dimmed so the two layouts don't read as one.
+            let edge = min(1, parts.compactBody / max(1, geometry.size.height))
+            let top = Color.black.opacity(max(0, (progress - 0.48) / 0.52))
+            let bottom = Color.black.opacity(min(1, progress * 1.4))
+            LinearGradient(stops: [
+                .init(color: top, location: 0),
+                .init(color: top, location: max(0, edge - 0.08)),
+                .init(color: bottom, location: min(1, edge + 0.06)),
+                .init(color: bottom, location: 1),
+            ], startPoint: .top, endPoint: .bottom)
+        }
+    }
+
     private var compactContent: some View {
         let preview = CompactTranslation(state)
         return VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
-                if let main = preview.translations.first {
-                    Text(main)
-                        .font(.title3)
-                        .foregroundStyle(.primary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if preview.translations.count > 1 {
-                    SectionHeader("Other Translations", first: false)
-                    VStack(alignment: .leading, spacing: PopupMetrics.rowGap) {
-                        ForEach(Array(preview.translations.dropFirst().enumerated()), id: \.offset) { _, translation in
-                            Text(translation).font(.body)
-                        }
-                    }
-                }
+                translationLines(preview.translations, sentence: isSentence)
                 if let example = preview.example {
                     SectionHeader("Examples", first: preview.translations.isEmpty)
-                    Text(example).font(.body)
+                    PopupTermText(text: example, match: PopupTermMatch(query)).font(PopupTypography.body)
                 }
             }
             .textSelection(.enabled)
             .padding(.horizontal, PopupMetrics.textInset)
             if let remainder = preview.remainder {
                 CompactRemainder(
-                    text: remainder, previewReducesTransparency: chrome.previewReducesTransparency, action: onExpand
+                    text: remainder, definition: state.definitionsItems.first,
+                    previewReducesTransparency: chrome.previewReducesTransparency, action: onExpand
                 )
-                    .padding(.top, PopupMetrics.rowGap)
             }
         }
         .padding(.bottom, preview.remainder == nil ? 12 : PopupMetrics.rowInset)
     }
 
-    private func dictionary(_ apple: AppleLexical) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            ForEach(Array(apple.groupedEntries.enumerated()), id: \.offset) { groupIndex, entry in
-                if !entry.pos.isEmpty {
-                    Text(entry.pos)
-                        .font(.callout.italic())
-                        .popupSecondaryText()
-                        .padding(.top, groupIndex == 0 ? 2 : 10)
-                        .padding(.bottom, 4)
+    private func resultContent(_ result: PopupResult) -> some View {
+        let match = PopupTermMatch(query)
+        return VStack(alignment: .leading, spacing: 0) {
+            translationLines(result.translations, sentence: result.isSentence)
+            if !result.definitions.isEmpty {
+                if !result.translations.isEmpty {
+                    Divider().padding(.top, PopupMetrics.sectionDividerGap)
                 }
+                SectionHeader(
+                    result.definitions.count == 1 ? "Definition" : "Definitions",
+                    first: result.translations.isEmpty,
+                    font: PopupTypography.body.weight(.semibold)
+                )
                 VStack(alignment: .leading, spacing: PopupMetrics.rowGap) {
-                    ForEach(Array(entry.senses.enumerated()), id: \.offset) { _, sense in
-                        senseRow(sense)
+                    ForEach(result.definitions, id: \.self) { definition in
+                        PopupTermText(text: definition, match: match).font(PopupTypography.body)
                     }
                 }
-                .padding(.top, entry.pos.isEmpty && groupIndex > 0 ? PopupMetrics.rowGap : 0)
             }
-        }
-    }
-
-    private func senseRow(_ sense: AppleSense) -> some View {
-        NumberedRow(number: sense.index) {
-            VStack(alignment: .leading, spacing: 2) {
-                if !sense.translation.isEmpty {
-                    Text(sense.translation)
-                        .font(.body)
-                        .foregroundStyle(.primary)
+            if !result.examples.isEmpty {
+                if !result.definitions.isEmpty {
+                    Divider().padding(.top, PopupMetrics.sectionDividerGap)
                 }
-                if !sense.label.isEmpty {
-                    Text("(\(sense.label))")
-                        .font(.callout)
-                        .popupSecondaryText()
-                }
-                ForEach(Array(sense.examples.enumerated()), id: \.offset) { _, pair in
-                    Text(pair.ru.isEmpty ? pair.en : "\(pair.en) — \(pair.ru)")
-                        .font(.callout)
-                        .popupSecondaryText()
+                SectionHeader("Examples", first: result.translations.isEmpty && result.definitions.isEmpty)
+                VStack(alignment: .leading, spacing: PopupMetrics.exampleGap) {
+                    ForEach(result.examples, id: \.en) { example in
+                        VStack(alignment: .leading, spacing: 2) {
+                            PopupTermText(text: example.en, match: match).font(PopupTypography.body)
+                            if !example.ru.isEmpty {
+                                PopupTermText(text: example.ru, match: match)
+                                    .font(PopupTypography.detail).popupSecondaryText()
+                            }
+                        }
+                        .accessibilityElement(children: .combine)
+                    }
                 }
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .textSelection(.enabled)
+        .padding(.horizontal, PopupMetrics.textInset)
+        .padding(.bottom, PopupMetrics.rowGap)
     }
 
-    private var definitions: some View {
-        VStack(alignment: .leading, spacing: PopupMetrics.rowGap) {
-            ForEach(Array(state.definitionsItems.enumerated()), id: \.offset) { index, item in
-                NumberedRow(number: index + 1) {
-                    Text(item)
-                        .font(.body)
-                        .foregroundStyle(.primary)
+    @ViewBuilder
+    private func translationLines(_ items: [String], sentence: Bool) -> some View {
+        if sentence {
+            VStack(alignment: .leading, spacing: PopupMetrics.rowGap) {
+                ForEach(Array(items.enumerated()), id: \.offset) { index, text in
+                    Text(text).font(index == 0 ? PopupTypography.translation : PopupTypography.body)
                 }
             }
-        }
-    }
-
-    private var examples: some View {
-        VStack(alignment: .leading, spacing: PopupMetrics.rowGap) {
-            ForEach(Array(state.examples.enumerated()), id: \.offset) { _, example in
-                Text(example.en)
-                    .font(.body)
-                    .foregroundStyle(.primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityElement(children: .combine)
-            }
+        } else if !items.isEmpty {
+            Text(items.joined(separator: " · ")).font(PopupTypography.translation)
         }
     }
 
@@ -332,26 +293,40 @@ struct TranslationPopupView: View {
         return banner
     }
 
-    @ViewBuilder
-    private var bottom: some View {
-        if announcing {
-            // Alone, it gets the panel's own vertical rhythm. Nothing at all once it is
-            // gone, and the panel then hides rather than stay up as empty glass.
-            if let announcement = chrome.announcement {
-                BannerRow(text: announcement.text, level: announcement.level)
-                    .padding(.vertical, 12)
+    private func bottom(progress: Double) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            measured(\.bottom) {
+                if announcing {
+                    // The announcement holds the panel's vertical rhythm on its own.
+                    if let announcement = chrome.announcement {
+                        BannerRow(text: announcement.text, level: announcement.level)
+                            .padding(.vertical, 12)
+                    }
+                } else if let banner = visibleBanner {
+                    BannerRow(text: banner.text, level: banner.level)
+                        .padding(.top, query.isEmpty ? 12 : 2)
+                        .padding(.bottom, hasResult ? 6 : 12)
+                }
+                if showsFooter {
+                    footer
+                        // Reset hover when a panel is shown again.
+                        .id(chrome.showCount)
+                }
             }
-        } else if let banner = visibleBanner {
-            BannerRow(text: banner.text, level: banner.level)
-                .padding(.top, query.isEmpty ? 12 : 2)
-                .padding(.bottom, hasResult ? 6 : 12)
+            if showsFooter && (chrome.isCompact || chrome.revealProgress != nil) {
+                let visible = chrome.isCompact ? 1 : 1 - max(0, (progress - 0.32) / 0.68)
+                let opacity = chrome.isCompact ? 1 : max(0, 1 - progress / 0.32)
+                MenuRow(item: PopupFooter.history, chrome: chrome) { onActivate(.history) }
+                    .padding(.horizontal, PopupMetrics.rowInset)
+                    .frame(height: PopupMetrics.rowHeight * visible, alignment: .top)
+                    .clipped()
+                    .opacity(opacity)
+                    .allowsHitTesting(chrome.isCompact)
+                    .accessibilityHidden(!chrome.isCompact)
+                    .id(chrome.showCount)
+            }
         }
-        if !announcing, hasResult {
-            footer
-                // A new showing starts with no row under the pointer: a row hovered when
-                // the panel was last hidden never heard the pointer leave.
-                .id(chrome.showCount)
-        }
+        .padding(.bottom, showsFooter ? PopupMetrics.rowInset : 0)
     }
 
     private var footer: some View {
@@ -359,12 +334,11 @@ struct TranslationPopupView: View {
             Divider()
                 .padding(.horizontal, PopupMetrics.separatorInset)
                 .padding(.bottom, PopupMetrics.separatorInset)
-            ForEach(PopupFooter.rows(for: model, compact: chrome.isCompact), id: \.row) { item in
+            ForEach(PopupFooter.rows(for: model), id: \.row) { item in
                 MenuRow(item: item, chrome: chrome) { onActivate(item.row) }
             }
         }
         .padding(.horizontal, PopupMetrics.rowInset)
-        .padding(.bottom, PopupMetrics.rowInset)
     }
 }
 
@@ -386,10 +360,13 @@ struct FooterRowState {
 /// panel controller to move the keyboard highlight through them.
 @MainActor
 enum PopupFooter {
+    static let history = FooterRowState(row: .history, title: PopupFooterRow.history.title, disabledReason: nil)
+
     /// Empty until there is a result: the footer shows only then.
     static func rows(for model: TranslationModel, compact: Bool = false) -> [FooterRowState] {
         let state = model.state
-        guard PopupContent.hasResult(state) else { return [] }
+        let result = PopupResult(state)
+        guard !result.isEmpty else { return [] }
         var rows = [
             FooterRowState(
                 row: .addToAnki, title: PopupFooterRow.addToAnki.title,
@@ -412,7 +389,7 @@ enum PopupFooter {
             ))
         }
         if compact {
-            rows.append(FooterRowState(row: .history, title: PopupFooterRow.history.title, disabledReason: nil))
+            rows.append(history)
         }
         return rows
     }
@@ -457,10 +434,9 @@ enum PopupMetrics {
     static let rowRadius: CGFloat = 7
     static let separatorInset: CGFloat = 6
     static let rowGap: CGFloat = 8
-    static let numberColumn: CGFloat = 18
-    static let numberSpacing: CGFloat = 6
-    static let indicatorInset: CGFloat = 6
-    static let compactRemainderHeight: CGFloat = 42
+    static let sectionDividerGap: CGFloat = 12
+    static let exampleGap: CGFloat = 10
+    static let compactRemainderHeight: CGFloat = 72
 }
 
 /// Set by the panel controller: whether the panel is capped, so the body scrolls, and
@@ -470,6 +446,15 @@ enum PopupMetrics {
 final class PopupChrome {
     var bodyScrolls = false
     var isCompact = false
+    /// Nil outside a reveal. Zero holds the old body while the new body is measured.
+    var revealProgress: Double?
+    var revealHeights: (initial: CGFloat, target: CGFloat)?
+
+    func progress(at height: CGFloat) -> Double {
+        guard let revealHeights else { return revealProgress ?? 1 }
+        let fraction = (height - revealHeights.initial) / (revealHeights.target - revealHeights.initial)
+        return min(1, max(0, fraction))
+    }
     /// Only set by the isolated snapshot harness.
     var previewReducesTransparency: Bool?
     /// The one highlighted footer row, as in a menu: the pointer puts it there, and so do
@@ -490,12 +475,20 @@ private final class HeightParts {
     var header: CGFloat = 0
     var body: CGFloat = 0
     var bottom: CGFloat = 0
+    var compactBody: CGFloat = 0
+    var bodyIsCompact = false
     var total: CGFloat { header + body + bottom }
+}
+
+private struct HeightSample: Equatable {
+    let height: CGFloat
+    let compact: Bool
+    let showing: Int
 }
 
 // Selectable SwiftUI text inside NSGlassEffectView can flatten hierarchical shape
 // styles. Keep AppKit's adaptive primary foreground and apply the secondary tone to
-// the view, after the glass treatment, so pronunciations/examples stay subordinate.
+// the view, after the glass treatment, so section labels and example translations stay subordinate.
 private extension View {
     func popupSecondaryText() -> some View {
         foregroundStyle(.primary).opacity(0.65)
@@ -504,17 +497,36 @@ private extension View {
 
 // MARK: - Pieces
 
+private enum PopupTypography {
+    static let headword = enlarged(.title2)
+    static let translation = enlarged(.title3)
+    static let body = enlarged(.body)
+    static let section = enlarged(.subheadline)
+    static let detail = enlarged(.callout)
+
+    private static func enlarged(_ style: NSFont.TextStyle) -> Font {
+        let nativeSize = NSFont.preferredFont(forTextStyle: style, options: [:]).pointSize
+        return .system(size: nativeSize + 1)
+    }
+}
+
 private struct CompactRemainder: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     let text: String
+    let definition: String?
     var previewReducesTransparency: Bool?
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             Label("Show Full Translation", systemImage: "chevron.down")
-                .font(.callout.weight(.medium))
-                .frame(maxWidth: .infinity, minHeight: PopupMetrics.compactRemainderHeight)
+                .font(PopupTypography.detail.weight(.medium))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .background(Color.primary.opacity(0.10), in: Capsule())
+                .padding(.leading, PopupMetrics.textInset)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: PopupMetrics.compactRemainderHeight)
                 .background {
                     if !(previewReducesTransparency ?? reduceTransparency) {
                         blurredDetail
@@ -523,67 +535,146 @@ private struct CompactRemainder: View {
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel("Show Full Translation")
         .accessibilityIdentifier("compact-expand")
     }
 
     private var detail: some View {
-        Text(text)
-            .font(.body)
-            .foregroundStyle(.primary)
-            .lineLimit(2)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(.horizontal, PopupMetrics.textInset)
+        VStack(alignment: .leading, spacing: 4) {
+            if let definition, !text.contains(definition) {
+                Text(definition).lineLimit(2)
+            }
+            Text(text).lineLimit(3)
+        }
+        .font(PopupTypography.body)
+        .foregroundStyle(.primary)
+        .padding(.horizontal, PopupMetrics.textInset)
+        .padding(.top, 8)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
     private var blurredDetail: some View {
         ZStack {
-            detail.blur(radius: 14)
-            detail.blur(radius: 8)
-                .mask(LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom))
-            detail.blur(radius: 4)
-                .mask(LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .center))
+            // The window's Liquid Glass remains the surface under the reveal.
+            // A second material would show its own rectangular compositing edge.
+            verticalMask([
+                .init(color: .clear, location: 0),
+                .init(color: .primary.opacity(0.035), location: 0.57),
+                .init(color: .clear, location: 1),
+            ])
+            detail.blur(radius: 12)
+                .mask(verticalMask([
+                    .init(color: .black.opacity(0.40), location: 0),
+                    .init(color: .black.opacity(0.36), location: 0.28),
+                    .init(color: .clear, location: 0.69),
+                ]))
+            detail.blur(radius: 26)
+                .mask(verticalMask([
+                    .init(color: .clear, location: 0.12),
+                    .init(color: .black.opacity(0.68), location: 0.65),
+                ]))
         }
-        .opacity(0.42)
+        // Feather the whole composite after blurring so both edges meet the card
+        // background even when the concealed text fills the entire preview.
+        .mask(verticalMask([
+            .init(color: .clear, location: 0),
+            .init(color: .black.opacity(0.2), location: 0.12),
+            .init(color: .black, location: 0.45),
+            .init(color: .black, location: 0.74),
+            .init(color: .clear, location: 1),
+        ]))
         .clipped()
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+
+    private func verticalMask(_ stops: [Gradient.Stop]) -> LinearGradient {
+        LinearGradient(stops: stops, startPoint: .top, endPoint: .bottom)
+    }
+}
+
+/// Keeps the text in one selectable view, with the emphasis attached to matching runs.
+private struct PopupTermText: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    let text: String
+    let match: PopupTermMatch
+
+    var body: some View {
+        let ranges = match.ranges(in: text)
+        if ranges.isEmpty {
+            Text(verbatim: text)
+        } else {
+            let styled = highlighted(ranges)
+            // The selectable text uses native drawing. Render the haze separately.
+            styled.background(alignment: .topLeading) {
+                styled
+                    .textRenderer(TermHaze())
+                    .textSelection(.disabled)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+    }
+
+    private func highlighted(_ ranges: [Range<String.Index>]) -> Text {
+        let illuminatedInk = colorScheme == .dark ? Color.white : Color(white: 0.30)
+        var result = Text(verbatim: "")
+        var start = text.startIndex
+        for range in ranges {
+            let prefix = Text(verbatim: String(text[start..<range.lowerBound]))
+            let term = Text(verbatim: String(text[range]))
+                .fontWeight(.semibold)
+                .foregroundStyle(illuminatedInk)
+                .customAttribute(TranslatedTerm())
+            result = Text("\(result)\(prefix)\(term)")
+            start = range.upperBound
+        }
+        let suffix = Text(verbatim: String(text[start...]))
+        return Text("\(result)\(suffix)")
+    }
+}
+
+private struct TranslatedTerm: TextAttribute {}
+
+private struct TermHaze: TextRenderer {
+    func draw(layout: Text.Layout, in context: inout GraphicsContext) {
+        for line in layout {
+            for run in line where run[TranslatedTerm.self] != nil {
+                let bounds = run.typographicBounds.rect
+                var haze = context
+                haze.translateBy(x: bounds.midX, y: bounds.midY)
+                haze.scaleBy(x: bounds.width / 2, y: bounds.height * 0.45)
+                haze.fill(
+                    Path(ellipseIn: CGRect(x: -1, y: -1, width: 2, height: 2)),
+                    with: .radialGradient(
+                        Gradient(colors: [.primary.opacity(0.07), .clear]),
+                        center: .zero, startRadius: 0, endRadius: 1
+                    )
+                )
+            }
+        }
     }
 }
 
 private struct SectionHeader: View {
     let title: String
-    var first: Bool
+    let first: Bool
+    let font: Font
 
-    init(_ title: String, first: Bool) {
+    init(_ title: String, first: Bool, font: Font = PopupTypography.section.weight(.semibold)) {
         self.title = title
         self.first = first
+        self.font = font
     }
 
     var body: some View {
         Text(title)
-            .font(.subheadline.weight(.semibold))
+            .font(font)
             .popupSecondaryText()
-            .padding(.top, first ? 0 : 14)
+            .padding(.top, first ? 0 : PopupMetrics.rowGap)
             .padding(.bottom, 4)
             .accessibilityAddTraits(.isHeader)
-    }
-}
-
-/// A numbers column (fixed width, trailing-aligned) and a content column.
-private struct NumberedRow<Content: View>: View {
-    let number: Int
-    @ViewBuilder var content: () -> Content
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: PopupMetrics.numberSpacing) {
-            Text("\(number)")
-                .font(.body.monospacedDigit())
-                .popupSecondaryText()
-                .frame(width: PopupMetrics.numberColumn, alignment: .trailing)
-            content()
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .accessibilityElement(children: .combine)
     }
 }
 
@@ -630,7 +721,7 @@ struct KeyHint: View {
     }
 }
 
-/// A footer row that looks and highlights exactly like a menu item.
+/// A popup action with its keyboard hint aligned to the trailing edge.
 private struct MenuRow: View {
     let item: FooterRowState
     let chrome: PopupChrome
@@ -647,9 +738,7 @@ private struct MenuRow: View {
                     Label(title, systemImage: "clock.arrow.circlepath")
                         .font(.body)
                 } else {
-                    Text(title)
-                        .font(.body)
-                        .lineLimit(1)
+                    Text(title).font(.body).lineLimit(1)
                 }
                 Spacer(minLength: 8)
                 if item.busy {

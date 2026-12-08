@@ -148,6 +148,39 @@ import Testing
         #expect(PopupContent.hasResult(state))
     }
 
+    @Test func fullCardKeepsTranslationsTogetherAndPromotesExamples() {
+        let state = ViewState(
+            original: "who", translationRaw: "кто?; которы́й; кто; какой; ВОЗ (Всемирная организация здравоохранения)",
+            definitionsItems: ["Used to ask about a person.", "Used to describe a person."],
+            examples: [.init(en: "Who is he?"), .init(en: "Who called?"), .init(en: "Main Translator: sample credits")],
+            apple: .init(ipaUk: "huː", pos: "pronoun", senses: [
+                .init(index: 1, label: "interrog", translation: "unused dictionary row", examples: [
+                    .init(en: "Who is he?", ru: "Кто о́н?"),
+                    .init(en: "Who goes there?", ru: "Кто идёт?"),
+                ]),
+            ])
+        )
+        let result = PopupResult(state)
+        #expect(result.translations == ["кто?", "который", "какой", "ВОЗ (Всемирная организация здравоохранения)"])
+        #expect(result.definitions == ["Used to ask about a person.", "Used to describe a person."])
+        #expect(result.examples.first?.ru == "Кто он?")
+        #expect(result.examples.map(\.en) == ["Who is he?", "Who called?", "Who goes there?"])
+    }
+
+    @Test func fullCardKeepsLongContentAndPreservesOrdinaryWordSpelling() {
+        let short = PopupResult(ViewState(original: "blue", translationRaw: "тёмно-си́ний"))
+        #expect(short.translations == ["тёмно-синий"])
+
+        let definition = String(repeating: "long definition ", count: 10).trimmingCharacters(in: .whitespaces)
+        let result = PopupResult(ViewState(
+            original: "The bank is open today.",
+            translationRaw: "Банк сегодня открыт.; Сегодня банк работает.",
+            definitionsItems: [definition]
+        ))
+        #expect(result.translations == ["Банк сегодня открыт.", "Сегодня банк работает."])
+        #expect(result.definitions == [definition])
+    }
+
     /// A word's alternatives read as one list; two whole sentences do not.
     @Test func sentenceAlternativesBecomeParagraphs() {
         #expect(PopupContent.translationParagraphs("банка; банк; берег") == ["банка; банк; берег"])
@@ -157,6 +190,26 @@ import Testing
         )
         #expect(PopupContent.translationParagraphs("Он пришёл?; Он пришёл") == ["Он пришёл?", "Он пришёл"])
         #expect(PopupContent.translationParagraphs("") == [])
+    }
+}
+
+@Suite struct PopupTermMatchTests {
+    @Test func matchesWholeWordsWithoutChangingTheirSpelling() {
+        let text = "Who knows who called? Whoever knows who's next."
+        let matches = PopupTermMatch("who").ranges(in: text)
+        #expect(matches.map { String(text[$0]) } == ["Who", "who", "who"])
+
+        let cyrillic = "БАНК, банковский, банк."
+        #expect(PopupTermMatch("Банк").ranges(in: cyrillic).map { String(cyrillic[$0]) } == ["БАНК", "банк"])
+    }
+
+    @Test func treatsPhrasesAndPunctuationLiterally() {
+        let phrase = "Look up a word, or look upper in the list."
+        #expect(PopupTermMatch("look up").ranges(in: phrase).map { String(phrase[$0]) } == ["Look up"])
+
+        let code = "C++ is related to C++17."
+        #expect(PopupTermMatch("C++").ranges(in: code).map { String(code[$0]) } == ["C++"])
+        #expect(PopupTermMatch(" ").ranges(in: code).isEmpty)
     }
 }
 

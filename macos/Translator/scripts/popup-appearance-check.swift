@@ -36,7 +36,7 @@ struct PopupAppearanceCheck {
             app.appearance = NSAppearance(named: appearance)
             let root = TranslationPopupView(
                 model: model, chrome: PopupChrome(),
-                onNaturalHeight: { _ in }, onActivate: { _ in }, onClose: {}
+                onNaturalHeight: { _, _, _ in }, onActivate: { _ in }, onExpand: {}, onClose: {}
             )
             let host = NSHostingView(rootView: root)
             host.sizingOptions = []

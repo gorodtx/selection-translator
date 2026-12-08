@@ -1,11 +1,9 @@
 from __future__ import annotations
 
-import re
+from unicodedata import category, name, normalize
 from urllib.parse import quote
 
 from translate_logic.domain.models import ExampleLimit, QueryLimit
-
-_LOOKUP_CLEAN_RE = re.compile(r"[^A-Za-z'-]+")
 
 
 def normalize_whitespace(value: str) -> str:
@@ -20,9 +18,21 @@ def normalize_text(value: str) -> str:
 
 
 def normalize_lookup_text(value: str) -> str:
-    normalized = normalize_text(value)
-    cleaned = _LOOKUP_CLEAN_RE.sub(" ", normalized)
-    return normalize_whitespace(cleaned)
+    normalized = normalize("NFC", normalize_text(value))
+    cleaned: list[str] = []
+    after_latin_letter = False
+    for character in normalized:
+        if character.isalpha() and (
+            character.isascii() or name(character, "").startswith("LATIN ")
+        ):
+            cleaned.append(character)
+            after_latin_letter = True
+        elif after_latin_letter and category(character).startswith("M"):
+            cleaned.append(character)
+        else:
+            cleaned.append(character if character in "'-" else " ")
+            after_latin_letter = False
+    return normalize_whitespace("".join(cleaned))
 
 
 def count_words(value: str) -> int:

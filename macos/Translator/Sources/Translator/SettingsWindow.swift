@@ -49,6 +49,7 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate, NSW
     private let model: AppModel
     private let applyHotKey: (KeyCombo?) -> Void
     private let suspendHotKey: (Bool) -> Void
+    private let applyCaptureHotKey: () -> Void
 
     private var panes: [SettingsPaneID: NSHostingController<AnyView>] = [:]
     /// Each pane's natural size, as SwiftUI last reported it.
@@ -62,11 +63,13 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate, NSW
     init(
         model: AppModel,
         applyHotKey: @escaping (KeyCombo?) -> Void,
-        suspendHotKey: @escaping (Bool) -> Void
+        suspendHotKey: @escaping (Bool) -> Void,
+        applyCaptureHotKey: @escaping () -> Void = {}
     ) {
         self.model = model
         self.applyHotKey = applyHotKey
         self.suspendHotKey = suspendHotKey
+        self.applyCaptureHotKey = applyCaptureHotKey
         // ⌘W closes it through File > Close, which the app delegate adds to the main menu
         // for every window of the app.
         let window = NSWindow(
@@ -221,7 +224,8 @@ final class SettingsWindowController: NSWindowController, NSToolbarDelegate, NSW
             return AnyView(GeneralSettingsPane(
                 model: model,
                 applyHotKey: applyHotKey,
-                suspendHotKey: suspendHotKey
+                suspendHotKey: suspendHotKey,
+                applyCaptureHotKey: applyCaptureHotKey
             ))
         case .sources:
             return AnyView(SourcesSettingsPane(model: model))

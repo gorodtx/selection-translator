@@ -184,7 +184,11 @@ class IpcServer:
                 # The reader detects EOF even while an Anki/examples handler awaits I/O.
                 # The worker keeps state-changing commands ordered within this peer.
                 if requests.full():
-                    break
+                    # Buffered readline() can run without yielding. Let the worker
+                    # drain ready requests before treating the peer as overloaded.
+                    await asyncio.sleep(0)
+                    if requests.full():
+                        break
                 requests.put_nowait(line)
         except asyncio.CancelledError:
             raise

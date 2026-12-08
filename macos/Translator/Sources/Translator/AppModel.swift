@@ -61,6 +61,18 @@ final class AppModel {
     }
     /// The global shortcut; nil when the user cleared it (Services still works).
     var hotKey: KeyCombo? = KeyCombo.defaultCombo
+    private(set) var captureShortcut = ScreenCaptureShortcut.automatic
+    var captureShortcutResolution: ScreenCaptureShortcut.Resolution {
+        captureShortcut.resolve(translationShortcut: hotKey)
+    }
+    var captureHotKey: KeyCombo? { captureShortcutResolution.combo }
+    /// Nil until the app has tried to register the capture shortcut.
+    private(set) var captureShortcutRegistration: Bool?
+    /// Whether Carbon actually registered the resolved capture shortcut.
+    var captureShortcutRegistered: Bool {
+        get { captureShortcutRegistration == true }
+        set { captureShortcutRegistration = newValue }
+    }
     var accessibilityTrusted: Bool = SelectionCapture.isTrusted
     /// Whether the current combination actually registered; another app may own it.
     var shortcutRegistered = true
@@ -88,6 +100,7 @@ final class AppModel {
     @ObservationIgnored private var pendingSettingsSave: Task<Void, Never>?
     /// Saves sent and not answered yet; a load meanwhile would bring back the old values.
     @ObservationIgnored private var settingsSavesInFlight = 0
+    @ObservationIgnored private var translationAnkiStatusInFlight = false
     private var bannerDismissTask: Task<Void, Never>?
     struct BannerMessage: Equatable, Identifiable {
         let id = UUID()
@@ -386,6 +399,15 @@ final class AppModel {
         ankiStatus = status
     }
 
+    func refreshAnkiStatusForTranslation() async {
+        // A burst of popups shares the settings connection. Keep its serial
+        // request queue free while an earlier window's status probe is waiting.
+        guard !translationAnkiStatusInFlight else { return }
+        translationAnkiStatusInFlight = true
+        defer { translationAnkiStatusInFlight = false }
+        await refreshAnkiStatus()
+    }
+
     func loadDecks() async {
         do {
             let response = try await client.send(IPCMethod.ankiDecks, as: AnkiDecksResponse.self)
@@ -565,6 +587,7 @@ final class AppModel {
     }
 
     func loadStoredHotKey() {
+        captureShortcut = ScreenCaptureShortcut(storageString: AppDefaults.store.string(forKey: Self.captureShortcutKey))
         guard let raw = AppDefaults.store.string(forKey: "hotKey") else { return }
         if raw == Self.noHotKey {
             hotKey = nil
@@ -573,6 +596,19 @@ final class AppModel {
         }
     }
 
+    /// A duplicate choice leaves the current capture preference intact.
+    func updateCaptureShortcut(_ shortcut: ScreenCaptureShortcut) -> Bool {
+        if case .sameAsTranslation = shortcut.resolve(translationShortcut: hotKey) { return false }
+        captureShortcut = shortcut
+        if let stored = shortcut.storageString {
+            AppDefaults.store.set(stored, forKey: Self.captureShortcutKey)
+        } else {
+            AppDefaults.store.removeObject(forKey: Self.captureShortcutKey)
+        }
+        return true
+    }
+
+    private static let captureShortcutKey = "captureHotKey"
     /// Stored for a shortcut the user cleared, so the default does not come back.
     private static let noHotKey = "none"
 

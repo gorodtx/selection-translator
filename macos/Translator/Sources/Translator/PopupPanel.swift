@@ -95,8 +95,16 @@ final class PopupPanelController: NSObject {
     private var width: CGFloat = PopupLayout.narrowWidth
     private var naturalHeight: CGFloat = 0
     private var naturalHeightWidth: CGFloat = 0
+    private var naturalHeightIsCompact = false
     private var heightReports = 0
     private var resizeScheduled = false
+    private struct RevealFade {
+        let started: CFTimeInterval
+        let duration: Double
+    }
+
+    private var revealFade: RevealFade?
+    private var revealDisplayLink: CADisplayLink?
     /// The first height after showing is applied without animation: there is no open
     /// animation, so the panel must not visibly grow into its first size.
     private var sizedSinceShow = false
@@ -127,10 +135,13 @@ final class PopupPanelController: NSObject {
     var isCompact: Bool { chrome.isCompact }
 
     func expandCompact() {
-        guard chrome.isCompact else { return }
+        guard isVisible, chrome.isCompact else { return }
+        chrome.revealProgress = 0
         chrome.isCompact = false
         if chrome.highlightedRow == .history { chrome.highlightedRow = nil }
     }
+
+    var snapshotRevealing: Bool { chrome.revealProgress != nil }
 
     func snapshotReduceCompactTransparency(_ enabled: Bool?) {
         chrome.previewReducesTransparency = enabled
@@ -171,6 +182,7 @@ final class PopupPanelController: NSObject {
         openHistory: @escaping () -> Void = {},
         onDismiss: @escaping () -> Void
     ) {
+        resetCompactReveal()
         self.onDismiss = onDismiss
         self.openAnki = openAnki
         self.openHistory = openHistory
@@ -209,11 +221,12 @@ final class PopupPanelController: NSObject {
         let provisional = panel.isVisible ? panel.frame.height : Self.headerOnlyHeight
         panel.setFrame(frame(height: provisional, pointer: pointer, visible: visible), display: false)
         hosting?.layoutSubtreeIfNeeded()
-        if heightReports != reports || naturalHeightWidth == width {
+        let measuredForShowing = naturalHeightWidth == width && naturalHeightIsCompact == chrome.isCompact
+        if heightReports != reports || measuredForShowing {
             panel.setFrame(frame(height: naturalHeight, pointer: pointer, visible: visible), display: false)
             hosting?.layoutSubtreeIfNeeded()
         }
-        let scrolls = naturalHeightWidth == width && naturalHeight.rounded(.up) > panel.frame.height
+        let scrolls = measuredForShowing && naturalHeight.rounded(.up) > panel.frame.height
         if chrome.bodyScrolls != scrolls {
             chrome.bodyScrolls = scrolls
             hosting?.layoutSubtreeIfNeeded()
@@ -245,6 +258,7 @@ final class PopupPanelController: NSObject {
         removeMonitors()
         lastHideReason = reason
         panel.orderOut(nil)
+        resetCompactReveal()
         if reason.endsSession {
             sessionsEnded += 1
             onDismiss?()
@@ -259,9 +273,11 @@ final class PopupPanelController: NSObject {
     // MARK: - Size
 
     /// The content's natural height changed (reported by the root view's geometry).
-    fileprivate func naturalHeightChanged(_ height: CGFloat) {
+    fileprivate func naturalHeightChanged(_ height: CGFloat, compact: Bool, showing: Int) {
+        guard compact == chrome.isCompact, showing == chrome.showCount else { return }
         naturalHeight = height
         naturalHeightWidth = width
+        naturalHeightIsCompact = compact
         heightReports &+= 1
         scheduleResize()
         if height < 0.5 {
@@ -299,6 +315,9 @@ final class PopupPanelController: NSObject {
 
     private func applyHeight() {
         guard let panel, panel.isVisible, naturalHeight > 0 else { return }
+        guard naturalHeightIsCompact == chrome.isCompact else { return }
+        // Measurements arriving during the reveal are applied once it settles.
+        guard chrome.revealHeights == nil, revealFade == nil else { return }
         let visible = (panel.screen ?? screen(containing: panel.frame.origin)).visibleFrame
         var height = PopupLayout.height(forNatural: naturalHeight, visibleHeight: visible.height)
         if holdsHeightWhileLoading {
@@ -314,6 +333,10 @@ final class PopupPanelController: NSObject {
         let target = PopupLayout.resized(current, toHeight: height, visible: visible)
         let scrolls = naturalHeight.rounded(.up) > height
         if chrome.bodyScrolls != scrolls { chrome.bodyScrolls = scrolls }
+        if chrome.revealProgress == 0 {
+            startCompactReveal(to: target, panel: panel)
+            return
+        }
         guard abs(target.height - panel.frame.height) > 0.5 || abs(target.minY - panel.frame.minY) > 0.5
             || abs(target.width - panel.frame.width) > 0.5
         else {
@@ -341,13 +364,71 @@ final class PopupPanelController: NSObject {
         }
     }
 
+    private func startCompactReveal(to frame: NSRect, panel: TranslationPanel) {
+        sizedSinceShow = true
+        let reduced = Motion.reduceMotion
+        // SwiftUI observes the actual native viewport height, so nothing can fade or
+        // move ahead of the window as AppKit resizes it.
+        if !reduced, abs(frame.height - panel.frame.height) > 0.5 {
+            chrome.revealHeights = (panel.frame.height, frame.height)
+            let showing = chrome.showCount
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = Motion.compactRevealDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                context.allowsImplicitAnimation = false
+                panel.animator().setFrame(frame, display: true)
+            } completionHandler: { [weak self, weak panel] in
+                MainActor.assumeIsolated {
+                    guard let self, let panel, panel.isVisible,
+                          self.chrome.showCount == showing, self.chrome.revealHeights != nil else { return }
+                    self.finishCompactReveal(panel: panel)
+                }
+            }
+            return
+        }
+
+        panel.setFrame(frame, display: true)
+        // A capped popup or Reduce Motion has no intermediate window sizes to follow.
+        revealFade = RevealFade(
+            started: CACurrentMediaTime(),
+            duration: reduced ? Motion.reducedRevealDuration : Motion.compactRevealDuration
+        )
+        let link = panel.displayLink(target: self, selector: #selector(advanceRevealFade(_:)))
+        revealDisplayLink = link
+        link.add(to: .main, forMode: .common)
+    }
+
+    @objc private func advanceRevealFade(_ link: CADisplayLink) {
+        guard link === revealDisplayLink, let reveal = revealFade, let panel, panel.isVisible else { return }
+        let elapsed = max(0, link.targetTimestamp - reveal.started)
+        let t = min(1, elapsed / reveal.duration)
+        chrome.revealProgress = t * t * (3 - 2 * t)
+        if t == 1 { finishCompactReveal(panel: panel) }
+    }
+
+    private func finishCompactReveal(panel: TranslationPanel) {
+        resetCompactReveal()
+        panel.invalidateShadow()
+        scheduleResize()
+    }
+
+    private func resetCompactReveal() {
+        revealDisplayLink?.invalidate()
+        revealDisplayLink = nil
+        revealFade = nil
+        chrome.revealHeights = nil
+        chrome.revealProgress = nil
+    }
+
     // MARK: - Panel
 
     private func makeRootView() -> TranslationPopupView {
         TranslationPopupView(
             model: model,
             chrome: chrome,
-            onNaturalHeight: { [weak self] height in self?.naturalHeightChanged(height) },
+            onNaturalHeight: { [weak self] height, compact, showing in
+                self?.naturalHeightChanged(height, compact: compact, showing: showing)
+            },
             onActivate: { [weak self] row in self?.perform(row) },
             onExpand: { [weak self] in self?.expandCompact() },
             onClose: { [weak self] in self?.dismiss() }

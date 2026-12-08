@@ -49,6 +49,7 @@ enum WindowSnapshot {
 /// - `TRANSLATOR_DEBUG_SNAPSHOT_TEXTS` — lookups to run, separated by `|`.
 /// - `TRANSLATOR_DEBUG_APPEARANCE` — `light`, `dark` or `both` (default).
 /// - `TRANSLATOR_DEBUG_SNAPSHOT_SCENES` — any of `popup,settings,history,anki,probes,compact` (compact is opt-in).
+/// - `TRANSLATOR_DEBUG_COMPACT_REVEAL_FRAMES=1` — captures the live compact reveal into a fixed crop.
 /// - `TRANSLATOR_DEBUG_ANKI_TEXT` — the lookup the `anki` scene opens Add to Anki for.
 /// - `TRANSLATOR_DEBUG_ANKI_BROWSER_PID` — PID of a browser in a disposable test profile.
 @MainActor
@@ -120,12 +121,14 @@ final class SnapshotRunner {
                 NSApp.appearance = NSAppearance(named: appearance)
                 if scenes.contains("popup") { await popupScenes(appearance: name) }
                 if scenes.contains("compact") { await compactScene(appearance: name) }
+                if scenes.contains("screen-capture") { await screenCaptureScene(appearance: name) }
                 if scenes.contains("settings") { await settingsScene(appearance: name) }
                 if scenes.contains("window") { await settingsReopenScene(appearance: name) }
                 if scenes.contains("history") { await historyScene(appearance: name) }
                 if scenes.contains("anki") { await ankiScene(appearance: name) }
                 if scenes.contains("probes") { await popupProbes() }
             }
+            if scenes.contains("screen-capture") { await screenCaptureSettingsProbe() }
             NSLog("[snapshot] done")
             BackendBootstrap.shared.stop()
             exit(0)
@@ -133,6 +136,578 @@ final class SnapshotRunner {
     }
 
     // MARK: - Scenes
+
+    private func screenCaptureScene(appearance: String) async {
+        guard let delegate, let screen = NSScreen.main,
+              let fixture = Self.screenCaptureFixture(for: screen) else {
+            NSLog("PROBE screen-capture-%@ FAIL no fixture", appearance)
+            return
+        }
+        defer {
+            delegate.snapshotEndScreenCapture()
+            delegate.snapshotHidePopup()
+        }
+        await screenCaptureVisualProbe(on: screen, appearance: appearance)
+        await screenCaptureImageReleaseProbe(on: screen, appearance: appearance, inFlight: false)
+        await screenCaptureImageReleaseProbe(on: screen, appearance: appearance, inFlight: true)
+        if appearance == "light" {
+            await screenCaptureRestartProbe(fixture.frame, text: fixture.text)
+            screenCaptureWorkspaceProbe(fixture.frame, text: fixture.text, screen: screen)
+        }
+
+        delegate.snapshotPresent(text: "bank")
+        guard let previousWindow = delegate.snapshotPopupWindow else {
+            NSLog("PROBE screen-capture-%@ FAIL original window missing", appearance)
+            return
+        }
+        await screenCaptureImmediateEscape(fixture.frame, keeping: previousWindow, appearance: appearance)
+
+        let recognized = try? await ScreenCaptureService.recognize(fixture.frame)
+        let found = recognized?.tokens.map { $0.text.lowercased() } ?? []
+        let recognizedFixture = found == fixture.text.tokens.map(\.text)
+        NSLog("PROBE screen-capture-%@-ocr %@ words=%@", appearance,
+              recognizedFixture ? "PASS" : "FAIL", found.joined(separator: " "))
+        let aligned = recognizedFixture && zip(recognized?.tokens ?? [], fixture.text.tokens).allSatisfy { actual, expected in
+            let actualBounds = actual.bounds
+            let tolerance = expected.bounds.insetBy(dx: -0.003, dy: -0.003)
+            let intersection = tolerance.intersection(actualBounds)
+            return actual.line == expected.line && !actualBounds.isEmpty && !intersection.isEmpty
+                && intersection.width * intersection.height >= 0.8 * actualBounds.width * actualBounds.height
+                && tolerance.contains(CGPoint(x: actualBounds.midX, y: actualBounds.midY))
+        }
+        NSLog("PROBE screen-capture-%@-ocr-geometry %@", appearance, aligned ? "PASS" : "FAIL")
+        if !recognizedFixture {
+            NSLog("[snapshot] screen-capture-%@ AppKit checks use expected fixture tokens after failed OCR", appearance)
+        }
+        let selectionText = recognizedFixture ? (recognized ?? fixture.text) : fixture.text
+        if let font = NSFont(name: "Menlo", size: 26), let sample = Self.screenCaptureFixture(for: screen, font: font),
+           let text = try? await ScreenCaptureService.recognize(sample.frame) {
+            let words = text.tokens.map(\.text).joined(separator: " ")
+            NSLog("[snapshot] mixed-script OCR comparison (%@, Menlo): %@", appearance, words)
+        }
+
+        delegate.snapshotStartScreenCapture(fixture.frame, text: .init(tokens: []))
+        var buttonExited = false
+        if let emptyOverlay = delegate.snapshotScreenCaptureWindow,
+           let escapeButton = emptyOverlay.contentView?.subviews.compactMap({ $0 as? NSButton }).first {
+            await waitUntil(timeout: 3) { emptyOverlay.isKeyWindow }
+            Self.postClick(at: escapeButton.convert(
+                CGPoint(x: escapeButton.bounds.midX, y: escapeButton.bounds.midY), to: nil
+            ), count: 1, in: emptyOverlay)
+            await waitUntil(timeout: 3) { delegate.snapshotScreenCaptureWindow == nil }
+            buttonExited = delegate.snapshotScreenCaptureWindow == nil && previousWindow.isVisible
+        }
+        NSLog("PROBE screen-capture-%@-escape-button %@", appearance, buttonExited ? "PASS" : "FAIL")
+        if !buttonExited { delegate.snapshotEndScreenCapture() }
+
+        delegate.snapshotStartScreenCapture(fixture.frame, text: selectionText)
+        guard let overlay = delegate.snapshotScreenCaptureWindow else {
+            NSLog("PROBE screen-capture-%@ FAIL no overlay", appearance)
+            return
+        }
+        await waitUntil(timeout: 3) { overlay.isKeyWindow }
+        try? await Task.sleep(for: .milliseconds(260))
+        let imageWritten = WindowSnapshot.write(overlay, to: output.appendingPathComponent("screen-capture-\(appearance).png"))
+        NSLog("PROBE screen-capture-%@-overlay %@ key=%d", appearance,
+              imageWritten && overlay.isKeyWindow ? "PASS" : "FAIL", overlay.isKeyWindow ? 1 : 0)
+        let coverAboveOld = overlay.frame == screen.frame && Self.screenCaptureWindow(overlay, isAbove: previousWindow)
+        NSLog("PROBE screen-capture-%@-layer-entry %@", appearance, coverAboveOld ? "PASS" : "FAIL")
+
+        func point(_ index: Int) -> CGPoint {
+            let bounds = selectionText.tokens[index].bounds
+            return CGPoint(x: overlay.frame.width * bounds.midX, y: overlay.frame.height * (1 - bounds.midY))
+        }
+        Self.postClick(at: point(1), count: 1, in: overlay)
+        Self.postClick(at: CGPoint(x: overlay.frame.width * 0.8, y: overlay.frame.height * 0.5), count: 1, in: overlay)
+        try? await Task.sleep(for: .milliseconds(90))
+        let ignoredEmpty = delegate.snapshotScreenCaptureTranslationCount == 0
+        NSLog("PROBE screen-capture-%@-cyrillic-and-blank %@", appearance, ignoredEmpty ? "PASS" : "FAIL")
+        Self.postClick(at: point(0), count: 1, in: overlay)
+        await waitUntil(timeout: 3) { delegate.snapshotScreenCaptureTranslationCount == 1 }
+        let wordWindow = delegate.snapshotPopupWindow
+        let clicked = delegate.snapshotModel.state.originalText == "look" && overlay.isVisible
+        NSLog("PROBE screen-capture-%@-click %@", appearance, clicked ? "PASS" : "FAIL")
+        Self.postClick(at: point(0), count: 2, in: overlay)
+        try? await Task.sleep(for: .milliseconds(120))
+        let stayedSingle = clicked && delegate.snapshotScreenCaptureTranslationCount == 1
+            && delegate.snapshotPopupWindow === wordWindow
+        NSLog("PROBE screen-capture-%@-double-click %@", appearance, stayedSingle ? "PASS" : "FAIL")
+
+        Self.postDrag(from: point(0), to: point(2), in: overlay)
+        await waitUntil(timeout: 3) { delegate.snapshotScreenCaptureTranslationCount == 2 }
+        let phraseWindow = delegate.snapshotPopupWindow
+        let dragged = delegate.snapshotModel.state.originalText == "look up"
+            && wordWindow?.isVisible == true && phraseWindow !== wordWindow
+        NSLog("PROBE screen-capture-%@-phrase %@", appearance, dragged ? "PASS" : "FAIL")
+
+        Self.postDrag(from: point(3), to: point(2), in: overlay)
+        await waitUntil(timeout: 3) { delegate.snapshotScreenCaptureTranslationCount == 3 }
+        let multilineWindow = delegate.snapshotPopupWindow
+        let multiline = delegate.snapshotModel.state.originalText == "up with"
+            && phraseWindow?.isVisible == true && multilineWindow !== phraseWindow
+        NSLog("PROBE screen-capture-%@-multiline-reverse %@", appearance, multiline ? "PASS" : "FAIL")
+        let newWindowsAbove = [wordWindow, phraseWindow, multilineWindow].allSatisfy {
+            guard let window = $0 else { return false }
+            return Self.screenCaptureWindow(window, isAbove: overlay)
+        }
+        NSLog("PROBE screen-capture-%@-layer-translations %@", appearance, newWindowsAbove ? "PASS" : "FAIL")
+
+        await screenCaptureCancelLookup(at: point(4), in: overlay, appearance: appearance)
+
+        NSApp.postEvent(Self.key(53, "\u{1B}", in: wordWindow ?? overlay), atStart: false)
+        await waitUntil(timeout: 3) { delegate.snapshotScreenCaptureTranslationCount == 2 }
+        let closedLatestFirst = multilineWindow?.isVisible == false && phraseWindow?.isVisible == true
+        let focusRestored = overlay.isKeyWindow && [wordWindow, phraseWindow].allSatisfy {
+            guard let window = $0 else { return false }
+            return Self.screenCaptureWindow(window, isAbove: overlay)
+        }
+        NSLog("PROBE screen-capture-%@-layer-restore %@", appearance, focusRestored ? "PASS" : "FAIL")
+        if let button = overlay.contentView?.subviews.compactMap({ $0 as? NSButton }).first {
+            Self.postClick(at: button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil),
+                           count: 1, in: overlay)
+        }
+        await waitUntil(timeout: 3) { delegate.snapshotScreenCaptureTranslationCount == 1 }
+        let closedPhraseSecond = phraseWindow?.isVisible == false && wordWindow?.isVisible == true
+        NSApp.postEvent(Self.key(53, "\u{1B}", in: overlay), atStart: false)
+        await waitUntil(timeout: 3) { delegate.snapshotScreenCaptureTranslationCount == 0 }
+        let keptCapture = overlay.isVisible && wordWindow?.isVisible == false
+        NSApp.postEvent(Self.key(53, "\u{1B}", in: overlay), atStart: false)
+        await waitUntil(timeout: 3) { delegate.snapshotScreenCaptureWindow == nil }
+        let exited = closedLatestFirst && closedPhraseSecond && keptCapture
+            && delegate.snapshotScreenCaptureWindow == nil && previousWindow.isVisible
+        NSLog("PROBE screen-capture-%@-escape %@", appearance, exited ? "PASS" : "FAIL")
+    }
+
+    private func screenCaptureImmediateEscape(
+        _ frame: ScreenCaptureFrame, keeping previousWindow: NSWindow, appearance: String
+    ) async {
+        guard let delegate else { return }
+        let sourcePID = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let appPID = ProcessInfo.processInfo.processIdentifier
+        delegate.snapshotStartScreenCapture(frame, text: .init(tokens: []))
+        guard let window = delegate.snapshotScreenCaptureWindow else {
+            NSLog("PROBE screen-capture-%@-immediate-escape FAIL no overlay", appearance)
+            return
+        }
+        let tookKeyImmediately = window.isKeyWindow
+        let keptSource = sourcePID == NSWorkspace.shared.frontmostApplication?.processIdentifier
+        NSApp.postEvent(Self.key(53, "\u{1B}", in: window), atStart: false)
+        await waitUntil(timeout: 1) { delegate.snapshotScreenCaptureWindow == nil }
+        let exited = tookKeyImmediately && delegate.snapshotScreenCaptureWindow == nil
+            && !window.isKeyWindow && !window.isVisible && previousWindow.isVisible
+        NSLog("PROBE screen-capture-%@-immediate-escape %@", appearance, exited ? "PASS" : "FAIL")
+        if let sourcePID, sourcePID != appPID {
+            let frontmost = keptSource && sourcePID == NSWorkspace.shared.frontmostApplication?.processIdentifier
+            NSLog("PROBE screen-capture-%@-source-frontmost %@", appearance, exited && frontmost ? "PASS" : "FAIL")
+        } else {
+            NSLog("PROBE screen-capture-%@-source-frontmost SKIP no external source app", appearance)
+        }
+        if !exited { delegate.snapshotEndScreenCapture() }
+    }
+
+    private func screenCaptureCancelLookup(at point: CGPoint, in overlay: NSWindow, appearance: String) async {
+        guard let delegate else { return }
+        let before = delegate.snapshotScreenCaptureTranslationCount
+        Self.postClick(at: point, count: 1, in: overlay)
+        await waitUntil(timeout: 2) {
+            delegate.snapshotScreenCaptureTranslationCount == before + 1
+                && delegate.snapshotModel.state.originalText == "care" && delegate.snapshotModel.activeRequestId != 0
+        }
+        let window = delegate.snapshotPopupWindow
+        let model = delegate.snapshotModel
+        guard delegate.snapshotScreenCaptureTranslationCount == before + 1,
+              model.state.originalText == "care", model.state.loading, model.activeRequestId != 0,
+              let window else {
+            NSLog("PROBE screen-capture-%@-cancel-in-flight FAIL no pending fixture lookup", appearance)
+            return
+        }
+        NSApp.postEvent(Self.key(53, "\u{1B}", in: window), atStart: false)
+        await waitUntil(timeout: 2) { delegate.snapshotScreenCaptureTranslationCount == before }
+        try? await Task.sleep(for: .milliseconds(850))
+        let cancelled = model.isClosed && !window.isVisible && overlay.isVisible
+            && delegate.snapshotScreenCaptureTranslationCount == before
+        NSLog("PROBE screen-capture-%@-cancel-in-flight %@", appearance, cancelled ? "PASS" : "FAIL")
+    }
+
+    private static func screenCaptureWindow(_ above: NSWindow, isAbove below: NSWindow) -> Bool {
+        guard let order = NSWindow.windowNumbers(options: []),
+              let frontIndex = order.firstIndex(of: NSNumber(value: above.windowNumber)),
+              let backIndex = order.firstIndex(of: NSNumber(value: below.windowNumber))
+        else { return false }
+        return frontIndex < backIndex
+    }
+
+    private func screenCaptureVisualProbe(on screen: NSScreen, appearance: String) async {
+        let visible = screen.visibleFrame
+        let frame = CGRect(x: visible.midX - 240, y: visible.midY - 150, width: 480, height: 300)
+        guard let fixture = Self.screenCaptureFixture(for: screen, displayFrame: frame, drawsBands: true) else {
+            NSLog("PROBE screen-capture-%@-reveal FAIL no visual fixture", appearance)
+            return
+        }
+        let left = CGPoint(x: frame.width * 0.15, y: frame.height * 0.6)
+        let right = CGPoint(x: frame.width * 0.8, y: left.y)
+        func point(in token: ScreenCaptureText.Token) -> CGPoint {
+            CGPoint(x: (token.bounds.maxX * frame.width) - 1, y: (1 - token.bounds.midY) * frame.height)
+        }
+        let word = point(in: fixture.text.tokens[0])
+        let cyrillic = point(in: fixture.text.tokens[1])
+        func sample(_ window: NSWindow) -> [CGFloat] {
+            guard let view = window.contentView,
+                  let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds)
+            else { return [] }
+            view.cacheDisplay(in: view.bounds, to: bitmap)
+            return [left, right, word, cyrillic].compactMap { point in
+                let x = Int(point.x / frame.width * CGFloat(bitmap.pixelsWide))
+                let y = Int((1 - point.y / frame.height) * CGFloat(bitmap.pixelsHigh))
+                return bitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB)?.redComponent
+            }
+        }
+
+        let empty = ScreenCaptureOverlay(frame: fixture.frame, onTranslate: { _, _ in }, onEscape: {})
+        empty.show()
+        try? await Task.sleep(for: .milliseconds(260))
+        let pending = sample(empty.window)
+        let showsStatus = empty.window.contentView?.accessibilityChildren()?.contains {
+            ($0 as? NSTextField)?.stringValue == "Recognizing text…"
+        } == true
+        let black = pending.count == 4 && pending.allSatisfy { $0 < 0.02 } && showsStatus
+        NSLog("PROBE screen-capture-%@-pending-black %@", appearance, black ? "PASS" : "FAIL")
+
+        empty.setText(.init(tokens: []))
+        empty.showMessage("No words in Latin script found.")
+        try? await Task.sleep(for: .milliseconds(280))
+        let noWords = sample(empty.window)
+        let noWordsStatus = empty.window.contentView?.accessibilityChildren()?.contains {
+            ($0 as? NSTextField)?.stringValue == "No words in Latin script found."
+        } == true
+        let revealed = noWords.count == 4 && noWords[0] - noWords[1] > 0.15
+            && noWords[0] < 0.72 && noWordsStatus
+        NSLog("PROBE screen-capture-%@-empty-reveal %@", appearance, revealed ? "PASS" : "FAIL")
+        empty.close()
+
+        let marked = ScreenCaptureOverlay(frame: fixture.frame, onTranslate: { _, _ in }, onEscape: {})
+        marked.show()
+        marked.setText(fixture.text)
+        try? await Task.sleep(for: .milliseconds(80))
+        let duringReveal = sample(marked.window)
+        try? await Task.sleep(for: .milliseconds(200))
+        let afterReveal = sample(marked.window)
+        marked.close()
+        let markerOnWord = revealed && afterReveal.count == 4
+            && abs(afterReveal[0] - noWords[0]) < 0.025 && abs(afterReveal[1] - noWords[1]) < 0.025
+            && afterReveal[2] > noWords[2] + 0.025 && abs(afterReveal[3] - noWords[3]) < 0.025
+        let together = revealed && duringReveal.count == 4 && (duringReveal[0] < 0.04
+            || duringReveal[2] > noWords[2] * duringReveal[0] / noWords[0] + 0.01)
+        NSLog("PROBE screen-capture-%@-marked-reveal %@ pending=%@ early=%@ empty=%@ marked=%@",
+              appearance, markerOnWord && together ? "PASS" : "FAIL",
+              String(describing: pending), String(describing: duringReveal),
+              String(describing: noWords), String(describing: afterReveal))
+    }
+
+    private func screenCaptureImageReleaseProbe(on screen: NSScreen, appearance: String, inFlight: Bool) async {
+        final class Pixels {
+            let bytes = UnsafeMutableRawPointer.allocate(byteCount: 16, alignment: 4)
+
+            init() { bytes.initializeMemory(as: UInt8.self, repeating: 127, count: 16) }
+            deinit { bytes.deallocate() }
+        }
+
+        weak var pixels: Pixels?
+        let overlay = autoreleasepool { () -> ScreenCaptureOverlay? in
+            let buffer = Pixels()
+            pixels = buffer
+            let owner = Unmanaged.passRetained(buffer)
+            guard let provider = CGDataProvider(dataInfo: owner.toOpaque(), data: buffer.bytes, size: 16,
+                                                releaseData: { info, _, _ in
+                if let info { Unmanaged<Pixels>.fromOpaque(info).release() }
+            }) else {
+                owner.release()
+                return nil
+            }
+            guard let image = CGImage(width: 2, height: 2, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: 8,
+                                      space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: .init(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue),
+                                      provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+            else { return nil }
+            let rect = CGRect(x: screen.visibleFrame.midX - 120, y: screen.visibleFrame.midY - 80,
+                              width: 240, height: 160)
+            let frame = ScreenCaptureFrame(displayID: 0, displayFrame: rect, image: image)
+            let overlay = ScreenCaptureOverlay(frame: frame, onTranslate: { _, _ in }, onEscape: {})
+            overlay.show()
+            overlay.setText(.init(tokens: []))
+            return overlay
+        }
+        guard let overlay, pixels != nil else {
+            NSLog("PROBE screen-capture-%@-image-release FAIL missing live image", appearance)
+            return
+        }
+        let retainedWindow = overlay.window
+        let pending: Task<Void, Never>? = inFlight ? Task { try? await Task.sleep(for: .milliseconds(50)) } : nil
+        autoreleasepool { overlay.close(after: pending) }
+        let drainedImage = pixels == nil
+        let hiddenImmediately = !retainedWindow.isVisible && retainedWindow.contentView == nil
+        await pending?.value
+        if inFlight { await waitUntil(timeout: 1) { !retainedWindow.isVisible } }
+        let released = drainedImage && hiddenImmediately && !retainedWindow.isVisible && retainedWindow.contentView == nil
+        let name = inFlight ? "pending-image-release" : "image-release"
+        NSLog("PROBE screen-capture-%@-%@ %@", appearance, name, released ? "PASS" : "FAIL")
+    }
+
+    private func screenCaptureRestartProbe(_ fixture: ScreenCaptureFrame, text: ScreenCaptureText) async {
+        var oldAcquisition: CheckedContinuation<ScreenCaptureFrame, Never>?
+        var oldRecognition: CheckedContinuation<ScreenCaptureText, Never>?
+        var recognizedDisplays: [UInt32] = []
+        var failures = 0
+        func frame(_ id: UInt32) -> ScreenCaptureFrame {
+            ScreenCaptureFrame(displayID: id, displayFrame: fixture.displayFrame, image: fixture.image)
+        }
+        let session = ScreenCaptureSession(
+            translate: { _, _ in nil }, dismissTranslation: { _ in }, translationWindow: { _ in nil },
+            reportFailure: { _, _ in failures += 1 },
+            freeze: { point in
+                if point.x == 1 { return await withCheckedContinuation { oldAcquisition = $0 } }
+                return frame(UInt32(point.x))
+            },
+            recognize: { frame in
+                recognizedDisplays.append(frame.displayID)
+                if frame.displayID == 3 { return await withCheckedContinuation { oldRecognition = $0 } }
+                return text
+            }
+        )
+        defer {
+            oldAcquisition?.resume(returning: frame(1))
+            oldRecognition?.resume(returning: text)
+            session.stop()
+        }
+
+        session.start(at: CGPoint(x: 1, y: 0))
+        await waitUntil(timeout: 1) { oldAcquisition != nil }
+        guard let acquisition = oldAcquisition else {
+            NSLog("PROBE screen-capture-late-acquisition FAIL initial capture did not begin")
+            return
+        }
+        session.screenParametersDidChange()
+        session.start(at: CGPoint(x: 2, y: 0))
+        await waitUntil(timeout: 1) { session.window?.isVisible == true && recognizedDisplays.contains(2) }
+        let second = session.window
+        oldAcquisition = nil
+        acquisition.resume(returning: frame(1))
+        try? await Task.sleep(for: .milliseconds(50))
+        let acquiredSafely = second?.isVisible == true && session.window === second
+            && recognizedDisplays == [2] && failures == 0
+        NSLog("PROBE screen-capture-late-acquisition %@", acquiredSafely ? "PASS" : "FAIL")
+        session.stop()
+
+        session.start(at: CGPoint(x: 3, y: 0))
+        await waitUntil(timeout: 1) { oldRecognition != nil }
+        guard let recognition = oldRecognition, let third = session.window else {
+            NSLog("PROBE screen-capture-late-recognition FAIL initial OCR did not begin")
+            return
+        }
+        session.escape()
+        let retired = !third.isVisible && third.contentView == nil
+        session.start(at: CGPoint(x: 4, y: 0))
+        await waitUntil(timeout: 1) { session.window?.isVisible == true && recognizedDisplays.contains(4) }
+        let fourth = session.window
+        oldRecognition = nil
+        recognition.resume(returning: .init(tokens: []))
+        try? await Task.sleep(for: .milliseconds(50))
+        let recognizedSafely = retired && !third.isVisible && fourth?.isVisible == true && session.window === fourth
+            && recognizedDisplays == [2, 3, 4] && failures == 0
+        NSLog("PROBE screen-capture-late-recognition %@", recognizedSafely ? "PASS" : "FAIL")
+    }
+
+    private func screenCaptureWorkspaceProbe(_ fixture: ScreenCaptureFrame, text: ScreenCaptureText, screen: NSScreen) {
+        guard let delegate else { return }
+        let workspace = NSWorkspace.shared
+        for (name, label) in [
+            (NSWorkspace.activeSpaceDidChangeNotification, "space"),
+            (NSWorkspace.sessionDidResignActiveNotification, "session"),
+            (NSWorkspace.willSleepNotification, "sleep"),
+            (NSWorkspace.screensDidSleepNotification, "display-sleep"),
+        ] {
+            delegate.snapshotStartScreenCapture(fixture, text: text)
+            let window = delegate.snapshotScreenCaptureWindow
+            workspace.notificationCenter.post(name: name, object: workspace)
+            let dismissed = window?.isVisible == false && delegate.snapshotScreenCaptureWindow == nil
+            NSLog("PROBE screen-capture-interrupt-%@ %@", label, dismissed ? "PASS" : "FAIL")
+            if !dismissed { delegate.snapshotEndScreenCapture() }
+        }
+
+        let expectsDifferentScale = ScreenCaptureFrame(displayID: fixture.displayID, displayFrame: fixture.displayFrame,
+                                                        backingScale: screen.backingScaleFactor + 0.5, image: fixture.image)
+        delegate.snapshotStartScreenCapture(expectsDifferentScale, text: text)
+        let window = delegate.snapshotScreenCaptureWindow
+        delegate.applicationDidChangeScreenParameters(Notification(name: NSApplication.didChangeScreenParametersNotification))
+        let dismissed = window?.isVisible == false && delegate.snapshotScreenCaptureWindow == nil
+        NSLog("PROBE screen-capture-interrupt-scale %@", dismissed ? "PASS" : "FAIL")
+        if !dismissed { delegate.snapshotEndScreenCapture() }
+    }
+
+    private func screenCaptureSettingsProbe() async {
+        guard let delegate, AppDefaults.isIsolated else {
+            NSLog("PROBE screen-capture-settings SKIP requires isolated defaults")
+            return
+        }
+        let first = ScreenCapturePermission.alert(alreadyRequested: false)
+        let retry = ScreenCapturePermission.alert(alreadyRequested: true)
+        let explained = first.buttons.map(\.title) == ["Continue", "Cancel"]
+            && retry.buttons.first?.title == "Open System Settings"
+            && first.informativeText.contains("one screenshot")
+            && first.informativeText.contains("in memory until you exit")
+            && first.informativeText.contains("Screen & System Audio Recording")
+        NSLog("PROBE screen-capture-permission-explanation %@", explained ? "PASS" : "FAIL")
+        screenCapturePermissionFlowProbe()
+        delegate.snapshotHotKeys = { _ in }
+        let previousHotKey = delegate.model.hotKey
+        let previousCaptureShortcut = delegate.model.captureShortcut
+        defer {
+            delegate.snapshotSettingsWindow.window?.close()
+            delegate.snapshotHotKeys = nil
+            delegate.model.updateHotKey(previousHotKey)
+            _ = delegate.model.updateCaptureShortcut(previousCaptureShortcut)
+        }
+        let main = KeyCombo(keyCode: 14, modifiers: KeyCombo.controlMask)
+        let custom = KeyCombo(keyCode: 40, modifiers: KeyCombo.controlMask | KeyCombo.optionMask)
+        let automatic = KeyCombo(keyCode: 14, modifiers: KeyCombo.controlMask | KeyCombo.shiftMask)
+        delegate.model.updateHotKey(main)
+        _ = delegate.model.updateCaptureShortcut(.automatic)
+        delegate.showSettings(pane: .general)
+        guard let window = delegate.snapshotSettingsWindow.window, await makeKey(window) else {
+            NSLog("PROBE screen-capture-settings SKIP settings never became key")
+            return
+        }
+        func search(_ view: NSView) -> ShortcutRecorderField? {
+            if let field = view as? ShortcutRecorderField,
+               field.accessibilityLabel() == "Screen Capture Shortcut" { return field }
+            return view.subviews.lazy.compactMap(search).first
+        }
+        await waitUntil(timeout: 2) { window.contentView.flatMap(search) != nil }
+        guard let field = window.contentView.flatMap(search) else {
+            NSLog("PROBE screen-capture-settings FAIL no capture shortcut field")
+            return
+        }
+        NSLog("PROBE screen-capture-settings-automatic %@", field.combo == automatic ? "PASS" : "FAIL")
+        func enter(_ letter: String, code: UInt16, modifiers: NSEvent.ModifierFlags) {
+            field.beginRecording()
+            if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: modifiers,
+                                            timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                                            context: nil, characters: letter, charactersIgnoringModifiers: letter,
+                                            isARepeat: false, keyCode: code) {
+                NSApp.postEvent(event, atStart: false)
+            }
+        }
+        enter("k", code: 40, modifiers: [.control, .option])
+        await waitUntil(timeout: 2) { delegate.model.captureShortcut == .custom(custom) }
+        delegate.model.loadStoredHotKey()
+        let saved = delegate.model.hotKey == main && delegate.model.captureShortcut == .custom(custom) && field.combo == custom
+        NSLog("PROBE screen-capture-settings-custom %@", saved ? "PASS" : "FAIL")
+        enter("e", code: 14, modifiers: .control)
+        await waitUntil(timeout: 2) { !field.isRecording }
+        let keptCustom = !field.isRecording && delegate.model.hotKey == main && field.combo == custom
+            && delegate.model.captureShortcut == .custom(custom)
+        NSLog("PROBE screen-capture-settings-conflict %@", keptCustom ? "PASS" : "FAIL")
+        if !Self.pressButton(titled: "Use Automatic", in: window) {
+            // SwiftUI can leave the in-process accessibility tree unbuilt. The
+            // button sits immediately after the recorder in the same HStack.
+            let point = field.convert(CGPoint(x: field.bounds.maxX + 36, y: field.bounds.midY), to: nil)
+            Self.postClick(at: point, count: 1, in: window)
+        }
+        await waitUntil(timeout: 2) { field.combo == automatic }
+        NSLog("PROBE screen-capture-settings-reset %@", field.combo == automatic
+              && delegate.model.captureShortcut == .automatic ? "PASS" : "FAIL")
+    }
+
+    private func screenCapturePermissionFlowProbe() {
+        let suite = "Translator.ScreenCapturePermissionProbe.\(UUID().uuidString)"
+        guard let defaults = UserDefaults(suiteName: suite) else {
+            NSLog("PROBE screen-capture-permission-flow FAIL no private defaults")
+            return
+        }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        var attempts = 0
+        var previouslyRequested: [Bool] = []
+        func advance(confirmed: Bool, granted: Bool) -> ScreenCapturePermission.NextStep {
+            ScreenCapturePermission.advance(defaults: defaults, confirm: { alreadyRequested in
+                previouslyRequested.append(alreadyRequested)
+                return confirmed
+            }, requestAccess: {
+                attempts += 1
+                return granted
+            })
+        }
+        let cancelled = advance(confirmed: false, granted: false)
+        let denied = advance(confirmed: true, granted: false)
+        let retry = advance(confirmed: true, granted: false)
+        defaults.removePersistentDomain(forName: suite)
+        let granted = advance(confirmed: true, granted: true)
+        let matches = cancelled == .none && denied == .none && retry == .openSettings && granted == .retryCapture
+            && attempts == 2 && previouslyRequested == [false, false, true, false]
+        NSLog("PROBE screen-capture-permission-flow %@", matches ? "PASS" : "FAIL")
+    }
+
+    private static func screenCaptureFixture(
+        for screen: NSScreen,
+        font: NSFont = .systemFont(ofSize: 26),
+        displayFrame: CGRect? = nil,
+        drawsBands: Bool = false
+    ) -> (frame: ScreenCaptureFrame, text: ScreenCaptureText)? {
+        let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        guard let id else { return nil }
+        let frame = displayFrame ?? screen.frame
+        let size = frame.size
+        let style: [NSAttributedString.Key: Any] = [
+            .font: font, .foregroundColor: NSColor.labelColor,
+        ]
+        let rows = [["look", "это", "up"], ["with", "care"]]
+        var drawings: [(NSAttributedString, CGRect)] = []
+        var tokens: [ScreenCaptureText.Token] = []
+        for (line, row) in rows.enumerated() {
+            var x = size.width * 0.32
+            let y = size.height * 0.32 + CGFloat(line) * 58
+            for word in row {
+                let label = NSAttributedString(string: word, attributes: style)
+                let labelSize = label.size()
+                let box = CGRect(origin: CGPoint(x: x, y: y), size: labelSize)
+                drawings.append((label, box))
+                tokens.append(.init(text: word, bounds: CGRect(
+                    x: box.minX / size.width, y: box.minY / size.height,
+                    width: box.width / size.width, height: box.height / size.height
+                ), line: line))
+                x += labelSize.width + 12
+            }
+        }
+        let image = NSImage(size: size, flipped: true) { rect in
+            if drawsBands {
+                NSColor(white: 0.78, alpha: 1).setFill()
+                rect.fill()
+                NSColor(white: 0.23, alpha: 1).setFill()
+                CGRect(x: rect.midX, y: rect.minY, width: rect.width / 2, height: rect.height).fill()
+            } else {
+                NSColor.windowBackgroundColor.setFill()
+                rect.fill()
+            }
+            for (label, box) in drawings { label.draw(in: box) }
+            return true
+        }
+        guard let bitmap = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
+        return (ScreenCaptureFrame(displayID: id, displayFrame: frame, image: bitmap),
+                ScreenCaptureText(tokens: tokens))
+    }
+
+    private static func postDrag(from start: CGPoint, to end: CGPoint, in window: NSWindow) {
+        let events: [(NSEvent.EventType, CGPoint)] = [
+            (.leftMouseDown, start), (.leftMouseDragged, end), (.leftMouseUp, end),
+        ]
+        for (type, point) in events {
+            if let event = NSEvent.mouseEvent(
+                with: type, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: window.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 1, pressure: 1
+            ) {
+                NSApp.postEvent(event, atStart: false)
+            }
+        }
+    }
 
     private func compactScene(appearance: String) async {
         guard let delegate else { return }
@@ -154,7 +729,8 @@ final class SnapshotRunner {
             delegate.snapshotHotKeyPress { nil }
             await waitUntil(timeout: 5) { delegate.snapshotPopup.isVisible && delegate.snapshotPopup.isCompact }
             let popup = delegate.snapshotPopup
-            guard previous.model.isClosed, !previous.isVisible, popup.isVisible, popup.isCompact,
+            guard previous.model.isClosed, !previous.isVisible, !previous.snapshotRevealing,
+                  popup.isVisible, popup.isCompact,
                   delegate.snapshotModel !== previous.model, delegate.snapshotModel.state.entryId == entryID
             else { return nil }
             return popup
@@ -175,11 +751,25 @@ final class SnapshotRunner {
         compact.snapshotReduceCompactTransparency(true)
         await capturePopup("compact-\(appearance)-reduced-transparency")
         compact.snapshotReduceCompactTransparency(nil)
+        if compactWindow.isKeyWindow {
+            let bodySize = NSFont.preferredFont(forTextStyle: .body, options: [:]).pointSize
+            let font = NSFont.systemFont(ofSize: bodySize + 1)
+            let prefixWidth = ("We sat on the river " as NSString).size(withAttributes: [.font: font]).width
+            let point = NSPoint(x: PopupMetrics.textInset + prefixWidth + 12, y: compactWindow.frame.height - 94)
+            Self.postClick(at: point, count: 2, in: compactWindow)
+            try? await Task.sleep(for: .milliseconds(200))
+            let selected = SelectionCapture.localSelection(in: compactWindow)
+            NSLog("PROBE compact-\(appearance)-highlight-selection \(selected == "bank" ? "PASS" : "FAIL") selected=\(selected ?? "-")")
+            compactWindow.makeFirstResponder(nil)
+        } else {
+            NSLog("PROBE compact-\(appearance)-highlight-selection SKIP panel not key")
+        }
 
         let compactHeight = compactWindow.frame.height
         let requestID = compact.model.activeRequestId
-        delegate.snapshotHotKeyPress { "  " }
-        try? await Task.sleep(for: .milliseconds(400))
+        await probeCompactReveal(appearance: appearance, popup: compact, window: compactWindow) {
+            delegate.snapshotHotKeyPress { "  " }
+        }
         let expanded = compact.isVisible && !compact.isCompact && delegate.snapshotPopupWindow === compactWindow
             && delegate.snapshotModel === compact.model && compact.model.state.entryId == entryID
             && compact.model.activeRequestId == requestID && compactWindow.frame.height > compactHeight
@@ -198,7 +788,7 @@ final class SnapshotRunner {
             + PopupMetrics.separatorInset + 1
         // Aim at the blurred field outside the label, using native window coordinates.
         let blurPoint = NSPoint(
-            x: PopupMetrics.textInset + 8,
+            x: blurWindow.frame.width - PopupMetrics.textInset - 8,
             y: footerHeight + PopupMetrics.rowInset + PopupMetrics.compactRemainderHeight / 2
         )
         Self.click(at: blurPoint, count: 1, in: blurWindow)
@@ -235,6 +825,72 @@ final class SnapshotRunner {
         selected.dismiss()
         historySource.dismiss()
         await probeCompactReopenCancellation(appearance: appearance, expectedEntryID: selectedEntryID)
+    }
+
+    private func probeCompactReveal(
+        appearance: String,
+        popup: PopupPanelController,
+        window: NSWindow,
+        expand: () -> Void
+    ) async {
+        let start = window.frame
+        let crop = CGRect(
+            x: start.minX, y: start.maxY - PopupLayout.maxHeight,
+            width: start.width, height: PopupLayout.maxHeight
+        )
+        let framesDirectory = environment["TRANSLATOR_DEBUG_COMPACT_REVEAL_FRAMES"] == "1"
+            ? output.appendingPathComponent("reveal-\(appearance)") : nil
+        if let framesDirectory {
+            try? FileManager.default.createDirectory(at: framesDirectory, withIntermediateDirectories: true)
+        }
+        let resizeSamples = WindowResizeSamples(window)
+        let notifications = NotificationCenter.default
+        notifications.addObserver(resizeSamples, selector: #selector(WindowResizeSamples.record(_:)),
+                                  name: NSWindow.didResizeNotification, object: window)
+        defer { notifications.removeObserver(resizeSamples) }
+        var captured: [(Int, CGImage)] = []
+        func captureFrame(_ index: Int) {
+            guard framesDirectory != nil, let image = backdrop.composite(panel: window, framing: crop) else { return }
+            captured.append((index, image))
+        }
+
+        captureFrame(0)
+        expand()
+        if framesDirectory != nil {
+            for index in stride(from: 2, through: 34, by: 2) {
+                try? await Task.sleep(for: .milliseconds(34))
+                captureFrame(index)
+            }
+        }
+        await waitUntil(timeout: 2) { !popup.snapshotRevealing }
+        captureFrame(36)
+        var usableCaptures = 0
+        if let framesDirectory {
+            for (index, image) in captured {
+                let url = framesDirectory.appendingPathComponent(String(format: "frame-%03d.png", index))
+                let bitmap = NSBitmapImageRep(cgImage: image)
+                // The compositor can return a blank image while the window changes size.
+                guard !PopupBackdrop.isBlank(bitmap),
+                      let data = bitmap.representation(using: .png, properties: [:]) else { continue }
+                do {
+                    try data.write(to: url)
+                    usableCaptures += 1
+                } catch {
+                    NSLog("[snapshot] write failed: \(error)")
+                }
+            }
+        }
+
+        let end = window.frame
+        let frames = resizeSamples.frames + [end]
+        let intermediate = Set(frames.filter { $0.height > start.height + 2 && $0.height < end.height - 2 }.map {
+            $0.height.rounded()
+        })
+        let ordered = zip(frames, frames.dropFirst()).allSatisfy { $0.height <= $1.height + 0.5 }
+        let anchored = frames.allSatisfy { abs($0.maxY - start.maxY) < 1.5 }
+        let movesGradually = Motion.reduceMotion || intermediate.count >= 4
+        let passed = !popup.snapshotRevealing && end.height > start.height && movesGradually && ordered && anchored
+        NSLog("PROBE compact-\(appearance)-reveal \(passed ? "PASS" : "FAIL") intermediate=\(intermediate.count) anchored=\(anchored) ordered=\(ordered) captured=\(usableCaptures)")
     }
 
     /// Hold a real scoped History response at the final boundary before opening a window.
@@ -325,6 +981,9 @@ final class SnapshotRunner {
             // The resize is event-driven: one turn to measure, 0.2 s of animation.
             try? await Task.sleep(for: .milliseconds(450))
             await capturePopup("popup-\(index)-\(slug)-\(appearance)")
+            if text == "who" {
+                await probeFullPopupAnki(delegate.snapshotPopup, appearance: appearance)
+            }
             // A capped entry: the body scrolled, to show it stays clipped between the
             // header and the footer.
             if text == "set", let window = delegate.snapshotPopupWindow,
@@ -369,6 +1028,22 @@ final class SnapshotRunner {
         delegate.snapshotHidePopup()
         backdrop.close()
         try? await Task.sleep(for: .milliseconds(300))
+    }
+
+    private func probeFullPopupAnki(_ popup: PopupPanelController, appearance: String) async {
+        guard ankiStandIn, let delegate else { return }
+        let result = PopupResult(popup.model.state)
+        let standardRows = PopupFooter.rows(for: popup.model).map(\.row)
+        let full = !popup.isCompact && result.translations.count > 3 && result.examples.count > 2
+            && standardRows == [.addToAnki, .copyTranslation, .newExamples]
+        NSLog("PROBE full-popup-content-\(appearance) \(full ? "PASS" : "FAIL") translations=\(result.translations.count) examples=\(result.examples.count)")
+        await configureAnkiStandIn()
+        delegate.snapshotOpenAnkiFromPopup()
+        await waitUntil(timeout: 5) { popup.model.upsertPreview != nil }
+        let offered = popup.model.upsertPreview?.values.translations ?? []
+        let draftMatches = full && Set(result.translations).isSubset(of: Set(offered))
+        NSLog("PROBE full-popup-anki-\(appearance) \(draftMatches ? "PASS" : "FAIL") shown=\(result.translations.count) offered=\(offered.count)")
+        delegate.snapshotWindow(id: "anki")?.close()
     }
 
     /// One image per pane, each selected the way the toolbar selects it, plus General with
@@ -1831,7 +2506,7 @@ final class SnapshotRunner {
         let independent = first.isVisible && second.isVisible && first !== second
             && first.model.state == before && second.model.state.originalText == captured
             && second.model.state.entryId != nil
-        NSLog("PROBE two-translation-windows \(independent ? "PASS" : "FAIL") first=\(first.model.state.originalText) second=\(second.model.state.originalText)")
+        NSLog("PROBE two-translation-windows \(independent ? "PASS" : "FAIL") first=\(first.model.state.originalText) second=\(second.model.state.originalText) firstVisible=\(first.isVisible) secondVisible=\(second.isVisible) distinct=\(first !== second) secondLoading=\(second.model.state.loading) secondEntry=\(second.model.state.entryId.map(String.init) ?? "-") error=\(second.model.lastError ?? "-")")
         NSLog("PROBE nested-selection-responder \(captured != nil && independent ? "PASS" : "FAIL") native selected text routed to hot key")
 
         let minimizable = [first.window, second.window].compactMap { $0 }.contains {
@@ -2062,6 +2737,7 @@ final class SnapshotRunner {
             let top = offset()
             await press(121, "\u{F72D}")  // Page Down
             let paged = offset()
+            let indicatorVisible = scroll.hasVerticalScroller && scroll.verticalScroller?.isHidden == false
             await press(119, "\u{F72B}")  // End
             let end = offset()
             await press(115, "\u{F729}")  // Home
@@ -2072,11 +2748,11 @@ final class SnapshotRunner {
             let flipped = scroll.documentView?.isFlipped ?? true
             let down: (CGFloat, CGFloat) -> Bool = { flipped ? $1 > $0 + 1 : $1 < $0 - 1 }
             let passed = down(top, paged) && (down(paged, end) || abs(paged - end) < 1) && abs(home - top) < 1
-                && down(top, spaced) && panel.isVisible
+                && down(top, spaced) && panel.isVisible && !indicatorVisible
             return (
                 passed,
-                String(format: "top=%.0f pageDown=%.0f end=%.0f home=%.0f space=%.0f flipped=%@ visible=%@",
-                       top, paged, end, home, spaced, "\(flipped)", "\(panel.isVisible)")
+                String(format: "top=%.0f pageDown=%.0f end=%.0f home=%.0f space=%.0f flipped=%@ visible=%@ indicatorVisible=%@",
+                       top, paged, end, home, spaced, "\(flipped)", "\(panel.isVisible)", "\(indicatorVisible)")
             )
         }
     }
@@ -2338,6 +3014,20 @@ final class SnapshotRunner {
 }
 
 @MainActor
+private final class WindowResizeSamples: NSObject {
+    private(set) var frames: [NSRect]
+
+    init(_ window: NSWindow) {
+        frames = [window.frame]
+    }
+
+    @objc func record(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        frames.append(window.frame)
+    }
+}
+
+@MainActor
 private final class CompactPresentationGate {
     private var continuation: CheckedContinuation<Void, Never>?
     private var released = false
@@ -2439,21 +3129,11 @@ final class PopupBackdrop {
 
     @discardableResult
     func write(panel: NSWindow, to url: URL) -> WriteResult {
-        guard let window, let capture = Self.capture else {
+        guard window != nil, Self.capture != nil else {
             NSLog("[snapshot] no composited capture for \(url.lastPathComponent); panel alone")
             return WindowSnapshot.write(panel, to: url) ? .written : .failed
         }
-        // Global display coordinates: origin at the top-left of the primary screen.
-        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
-        let area = panel.frame.insetBy(dx: -Self.captureMargin, dy: -Self.captureMargin)
-        let rect = CGRect(x: area.minX, y: primaryHeight - area.maxY, width: area.width, height: area.height)
-        // Front to back.
-        var ids: [UnsafeRawPointer?] = [panel.windowNumber, window.windowNumber].map {
-            UnsafeRawPointer(bitPattern: UInt($0))
-        }
-        guard let array = CFArrayCreate(nil, &ids, ids.count, nil),
-              let image = capture(rect, array, 0)?.takeRetainedValue()
-        else {
+        guard let image = composite(panel: panel, framing: panel.frame) else {
             NSLog("[snapshot] could not capture \(url.lastPathComponent)")
             return .failed
         }
@@ -2473,8 +3153,22 @@ final class PopupBackdrop {
         }
     }
 
+    func composite(panel: NSWindow, framing: CGRect) -> CGImage? {
+        guard let window, let capture = Self.capture else { return nil }
+        // Global display coordinates: origin at the top-left of the primary screen.
+        let primaryHeight = NSScreen.screens.first?.frame.height ?? 0
+        let area = framing.insetBy(dx: -Self.captureMargin, dy: -Self.captureMargin)
+        let rect = CGRect(x: area.minX, y: primaryHeight - area.maxY, width: area.width, height: area.height)
+        // Front to back.
+        var ids: [UnsafeRawPointer?] = [panel.windowNumber, window.windowNumber].map {
+            UnsafeRawPointer(bitPattern: UInt($0))
+        }
+        guard let array = CFArrayCreate(nil, &ids, ids.count, nil) else { return nil }
+        return capture(rect, array, 0)?.takeRetainedValue()
+    }
+
     /// One colour at the centre, the corners and the text column: nothing was composited.
-    private static func isBlank(_ bitmap: NSBitmapImageRep) -> Bool {
+    fileprivate static func isBlank(_ bitmap: NSBitmapImageRep) -> Bool {
         let w = bitmap.pixelsWide, h = bitmap.pixelsHigh
         guard w > 4, h > 4 else { return true }
         let points = [(w / 2, h / 2), (2, 2), (w - 3, h - 3), (w / 4, h / 2), (w / 2, h / 4), (3 * w / 4, 3 * h / 4)]

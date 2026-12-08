@@ -156,6 +156,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let model: AppModel
     private let client: IPCClient
     private let hotKeys = HotKeyManager()
+    private let captureHotKeys = HotKeyManager(signature: 0x54525343) // 'TRSC'
+    private var presentingScreenCapturePermission = false
+    private var screenCaptureContextRevision = 0
+    private var screenCaptureWorkspaceObservers: [NSObjectProtocol] = []
+    private lazy var screenCapture = ScreenCaptureSession(
+        translate: { [weak self] text, point in self?.present(text: text, at: point) },
+        dismissTranslation: { [weak self] id in self?.translationPanels[id]?.dismiss() },
+        translationWindow: { [weak self] id in self?.translationPanels[id]?.window },
+        reportFailure: { [weak self] error, point in self?.reportScreenCaptureFailure(error, at: point) }
+    )
     private var announceDismissal: Task<Void, Never>?
     private lazy var announcementPanel = PopupPanelController(model: TranslationModel(app: model))
     // The ID also records the order in which the windows opened.
@@ -181,6 +191,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)   // menu-bar app: no Dock icon
+        observeScreenCaptureWorkspace()
         BackendBootstrap.shared.onFailure = { [weak self] message in
             self?.model.backendFailure = message
             self?.model.show(banner: message, level: .error)
@@ -260,12 +271,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        screenCaptureWorkspaceObservers.forEach(NSWorkspace.shared.notificationCenter.removeObserver)
+        screenCapture.stop()
         stopMonitoringTranslationClicks()
         cancelCompactReopen()
         for panel in translationPanels.values { panel.model.close() }
         BackendBootstrap.shared.stop()
         hotKeys.unregister()
+        captureHotKeys.unregister()
         model.stop()
+    }
+
+    func applicationDidChangeScreenParameters(_ notification: Notification) {
+        screenCaptureContextRevision &+= 1
+        screenCapture.screenParametersDidChange()
+    }
+
+    private func observeScreenCaptureWorkspace() {
+        let changes: [Notification.Name] = [
+            NSWorkspace.activeSpaceDidChangeNotification,
+            NSWorkspace.sessionDidResignActiveNotification,
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+        ]
+        let center = NSWorkspace.shared.notificationCenter
+        screenCaptureWorkspaceObservers = changes.map { name in
+            center.addObserver(forName: name, object: NSWorkspace.shared, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.screenCaptureContextRevision &+= 1
+                    self.screenCapture.stop()
+                }
+            }
+        }
     }
 
     // MARK: - Hot key & selection
@@ -278,17 +316,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             snapshotHotKeys(combo)
             return
         }
+        defer { applyCaptureHotKey() }
         guard let combo else {
             hotKeys.unregister()
             model.shortcutRegistered = false
             return
         }
+        if captureHotKeys.current == combo { captureHotKeys.unregister() }
         let registered = hotKeys.register(combo) { [weak self] in
             MainActor.assumeIsolated { self?.translateSelection() }
         }
         model.shortcutRegistered = registered
         if !registered {
             announce("\(combo.displayString) is already taken by another app.", level: .warning)
+        }
+    }
+
+    private func applyCaptureHotKey() {
+        guard ProcessInfo.processInfo.environment["TRANSLATOR_DEBUG_SNAPSHOT"]?.isEmpty != false else { return }
+        guard let combo = model.captureHotKey, combo != model.hotKey else {
+            captureHotKeys.unregister()
+            model.captureShortcutRegistered = false
+            return
+        }
+        model.captureShortcutRegistered = captureHotKeys.current == combo || captureHotKeys.register(combo) { [weak self] in
+            MainActor.assumeIsolated { self?.beginScreenCapture() }
+        }
+    }
+
+    private func beginScreenCapture() {
+        guard !presentingScreenCapturePermission else { return }
+        screenCapture.start(at: NSEvent.mouseLocation)
+    }
+
+    private func reportScreenCaptureFailure(_ error: Error, at point: CGPoint) {
+        guard let failure = error as? ScreenCaptureFailure, case .permissionDenied = failure else {
+            announce(error.localizedDescription, level: .warning, at: point)
+            return
+        }
+        guard !AppDefaults.isIsolated, !presentingScreenCapturePermission else { return }
+        presentingScreenCapturePermission = true
+        defer { presentingScreenCapturePermission = false }
+
+        let context = screenCaptureContextRevision
+        let step = ScreenCapturePermission.advance(defaults: AppDefaults.store, confirm: { alreadyRequested in
+            let alert = ScreenCapturePermission.alert(alreadyRequested: alreadyRequested)
+            NSApp.activate()
+            let response = alert.runModal()
+            return response == .alertFirstButtonReturn && context == screenCaptureContextRevision
+        }, requestAccess: CGRequestScreenCaptureAccess)
+        guard context == screenCaptureContextRevision else { return }
+
+        switch step {
+        case .openSettings:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+                NSWorkspace.shared.open(url)
+            }
+        case .retryCapture:
+            screenCapture.start(at: point)
+        case .none:
+            break
         }
     }
 
@@ -420,15 +507,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         present(text: text)
     }
 
-    private func present(text: String, at pointer: CGPoint? = nil) {
+    @discardableResult
+    private func present(text: String, at pointer: CGPoint? = nil) -> Int? {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty else { return }
+        guard !query.isEmpty else { return nil }
         let lookup = TranslationModel(app: model, text: text)
-        showPopup(lookup, at: pointer ?? NSEvent.mouseLocation)
+        let id = showPopup(lookup, at: pointer ?? NSEvent.mouseLocation)
         Task { await lookup.translate(text) }
+        return id
     }
 
-    private func showPopup(_ lookup: TranslationModel, at pointer: CGPoint, compact: Bool = false) {
+    @discardableResult
+    private func showPopup(_ lookup: TranslationModel, at pointer: CGPoint, compact: Bool = false) -> Int {
         cancelCompactReopen()
         announceDismissal?.cancel()
         announcementPanel.hide(reason: .announcementEnded)
@@ -454,6 +544,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onDismiss: { [weak self] in self?.closePopup(id) }
         )
         startMonitoringTranslationClicks()
+        return id
     }
 
     private func closePopup(_ id: Int) {
@@ -467,6 +558,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         close(id: ankiWindowID(for: id))
         panel.model.close()
         if translationPanels.isEmpty { stopMonitoringTranslationClicks() }
+        screenCapture.translationDidClose(id)
     }
 
     private func startMonitoringTranslationClicks() {
@@ -478,6 +570,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }) {
             translationMouseMonitors.append(monitor)
         }
+        // Snapshot runs send their own local clicks. Work in another app should not
+        // dismiss a fixture halfway through a capture or a behaviour probe.
+        guard ProcessInfo.processInfo.environment["TRANSLATOR_DEBUG_SNAPSHOT"]?.isEmpty != false else { return }
         if let monitor = NSEvent.addGlobalMonitorForEvents(matching: mouseDown, handler: { [weak self] _ in
             MainActor.assumeIsolated { self?.dismissLatestTranslation(clickedWindow: nil) }
         }) {
@@ -491,6 +586,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func dismissLatestTranslation(clickedWindow: NSWindow?) {
+        guard !screenCapture.isActive else { return }
         if let clickedWindow {
             // The user may be reading or selecting text in an earlier translation.
             guard !(clickedWindow is AnkiDialogWindow),
@@ -608,8 +704,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if suspended { snapshotHotKeys(nil) } else { applyHotKey(model.hotKey) }
                 return
             }
-            if suspended { hotKeys.unregister() } else { applyHotKey(model.hotKey) }
-        }
+            if suspended {
+                hotKeys.unregister()
+                captureHotKeys.unregister()
+            } else {
+                applyHotKey(model.hotKey)
+            }
+        },
+        applyCaptureHotKey: { [weak self] in self?.applyCaptureHotKey() }
     )
 
     private func ankiWindowID(for id: Int) -> String { "anki-\(id)" }
@@ -814,6 +916,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func snapshotHotKeyPress(capture: () -> String?) {
         translateSelection(capture: capture, refreshTrust: false, at: snapshotPointer)
     }
+    func snapshotStartScreenCapture(_ frame: ScreenCaptureFrame, text: ScreenCaptureText) {
+        screenCapture.showFixture(frame, text: text)
+    }
+    var snapshotScreenCaptureWindow: NSWindow? { screenCapture.window }
+    var snapshotScreenCaptureTranslationCount: Int { screenCapture.translationIDs.count }
+    func snapshotEndScreenCapture() { screenCapture.stop() }
     var snapshotPendingCompactLookup: TranslationModel? { pendingCompactLookup }
     var snapshotAwaitCompactPresentation: (() async -> Void)?
     var snapshotVisibleTranslationCount: Int { translationPanels.values.filter(\.isVisible).count }

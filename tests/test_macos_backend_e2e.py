@@ -23,9 +23,15 @@ from desktop_app.application.ports.interfaces import AnkiPort, TranslatorPort
 from desktop_app.application.use_cases.anki_flow import AnkiFlow
 from desktop_app.application.use_cases.translation_flow import TranslationFlow
 from desktop_app.config import AnkiConfig, AnkiFieldMap, AppConfig, LanguageConfig
-from desktop_app.infrastructure.anki.client import AnkiAddResult, AnkiIdListResult
+from desktop_app.infrastructure.anki.client import (
+    AnkiAddResult,
+    AnkiIdListResult,
+    AnkiListResult,
+)
+from desktop_app.infrastructure.services import translation_service
 from desktop_app.infrastructure.services.container import AppServices
 from desktop_app.infrastructure.services.history import HistoryStore
+from desktop_app.infrastructure.services.result_cache import ResultCache
 from desktop_app.infrastructure.services.runtime import AsyncRuntime
 from desktop_app.platform.macos.daemon import BackendApi, db_status
 from desktop_app.platform.macos.ipc import protocol
@@ -88,10 +94,21 @@ class _NoAnki:
         raise AssertionError(f"anki must not be reached ({name})")
 
 
+class _AnkiStatusProbe(_NoAnki):
+    def __init__(self) -> None:
+        self.calls = 0
+        self.reply: Future[AnkiListResult] = Future()
+
+    def model_names(self) -> Future[AnkiListResult]:
+        self.calls += 1
+        return self.reply
+
+
 class _DeferredTranslator(_Translator):
     def __init__(self) -> None:
         super().__init__()
         self.jobs: dict[str, Future[TranslationResult]] = {}
+        self.partials: dict[str, Callable[[TranslationResult], None]] = {}
 
     def translate(
         self,
@@ -101,8 +118,15 @@ class _DeferredTranslator(_Translator):
         target_lang: str,
         on_partial: Callable[[TranslationResult], None] | None = None,
     ) -> Future[TranslationResult]:
-        del lookup_text, source_lang, target_lang, on_partial
-        return self.jobs.setdefault(text, Future())
+        del lookup_text, source_lang, target_lang
+        self.calls.append(text)
+        job = self.jobs.get(text)
+        if job is None or job.done():
+            job = Future()
+            self.jobs[text] = job
+            if on_partial is not None:
+                self.partials[text] = on_partial
+        return job
 
 
 class _Anki:
@@ -181,16 +205,30 @@ class _Client:
     async def call(self, method: str, **params: object) -> JsonObject:
         return await self.receive(await self.send(method, **params))
 
+    async def _read(self) -> JsonObject:
+        line = await asyncio.wait_for(self._reader.readline(), 10)
+        assert line, "backend closed the connection"
+        message = protocol.as_json_object(json.loads(line.decode("utf-8")))
+        assert message is not None
+        if "event" in message:
+            self._events.append(message)
+        return message
+
     async def receive(self, request_id: int) -> JsonObject:
         while True:
-            line = await asyncio.wait_for(self._reader.readline(), 10)
-            assert line, "backend closed the connection"
-            message = protocol.as_json_object(json.loads(line.decode("utf-8")))
-            assert message is not None
-            if message.get("id") == request_id:
+            message = await self._read()
+            if "id" in message:
+                assert message["id"] == request_id
                 return message
-            if "event" in message:
-                self._events.append(message)
+
+    async def receive_final(self) -> JsonObject:
+        while True:
+            message = await self._read()
+            if message.get("event") == Event.TRANSLATION_STATE:
+                payload = protocol.as_json_object(message["payload"])
+                assert payload is not None
+                if payload["phase"] == protocol.Phase.FINAL:
+                    return payload
 
     async def close(self) -> None:
         self._writer.close()
@@ -212,6 +250,9 @@ async def _serve(
     translator: TranslatorPort | None = None,
     anki: AnkiPort | None = None,
     config: AppConfig | None = None,
+    *,
+    daemon_dispatch: bool = False,
+    runtime: AsyncRuntime | None = None,
 ) -> AsyncIterator[IpcServer]:
     socket_path = _socket_path()
     services = _Services(
@@ -222,19 +263,24 @@ async def _serve(
         anki_flow=AnkiFlow(
             service=anki if anki is not None else cast(AnkiPort, _NoAnki())
         ),
-        runtime=AsyncRuntime(),
+        runtime=runtime if runtime is not None else AsyncRuntime(),
     )
     server_box: list[IpcServer] = []
+    loop = asyncio.get_running_loop()
+
+    def dispatch(callback: Callable[[], None]) -> None:
+        loop.call_soon_threadsafe(callback)
+
     session = BackendSession(
         services=cast(AppServices, services),
         config=config if config is not None else _config(),
-        dispatch=call_inline,
+        dispatch=dispatch if daemon_dispatch else call_inline,
         emit=lambda event, payload: server_box[0].broadcast(event, payload),
         save_config=lambda config: None,
     )
     api = BackendApi(
         session=session,
-        loop=asyncio.get_running_loop(),
+        loop=loop,
         socket_path=socket_path,
         request_shutdown=lambda: None,
         engines=lambda: {"apple_dictionary": False, "apple_translation": False},
@@ -336,6 +382,156 @@ def test_window_sessions_route_reverse_completions_and_history() -> None:
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize("word_text", ["look", "café", "résumé", "Å", "é"])
+def test_capture_window_async_callbacks_are_isolated_by_socket_and_request(
+    word_text: str,
+) -> None:
+    async def scenario() -> None:
+        translator = _DeferredTranslator()
+        phrase = "look\nэто up"
+        async with (
+            asyncio.timeout(5),
+            _serve(translator, daemon_dispatch=True) as server,
+            _connect(server) as main,
+            _connect(server, window=True) as old,
+            _connect(server, window=True) as word,
+            _connect(server, window=True) as span,
+        ):
+            await old.call("translate", text="bank")
+            await asyncio.to_thread(translator.jobs["bank"].set_result, RESULT)
+            assert (await old.call("copy_all"))["ok"] is True
+
+            word_reply, span_reply = await asyncio.gather(
+                word.call("translate", text=word_text),
+                span.call("translate", text=phrase),
+            )
+            assert word_reply["id"] == span_reply["id"]
+            assert sorted(translator.calls) == sorted(["bank", word_text, phrase])
+            word_job = translator.jobs[word_text]
+            assert word_job.set_running_or_notify_cancel()
+            assert _translate_events(word) == [("begin", word_text)]
+            assert _translate_events(span) == [("begin", phrase)]
+
+            for params in ({}, {"text": " \n "}, {"text": "это"}):
+                invalid = await span.call("translate", **params)
+                error = protocol.as_json_object(invalid["error"])
+                assert error is not None and error["code"] == "invalid_params"
+            assert sorted(translator.calls) == sorted(["bank", word_text, phrase])
+
+            await asyncio.to_thread(translator.partials[phrase], RESULT)
+            await asyncio.to_thread(translator.jobs[phrase].set_result, RESULT)
+            assert (await span.call("copy_all"))["ok"] is True
+            span_snapshot = protocol.as_json_object(span_reply["result"])
+            assert span_snapshot is not None
+            for event in span.events:
+                if event["event"] != Event.TRANSLATION_STATE:
+                    continue
+                payload = protocol.as_json_object(event["payload"])
+                assert payload is not None
+                assert payload["request_id"] == span_snapshot["request_id"]
+                state = protocol.as_json_object(payload["state"])
+                assert state is not None and state["original_raw"] == phrase
+            assert _translate_events(span) == [
+                ("begin", phrase),
+                ("partial", phrase),
+                ("final", phrase),
+            ]
+
+            assert (await word.call("cancel"))["ok"] is True
+            next_reply = await word.call("translate", text="look up")
+            next_snapshot = protocol.as_json_object(next_reply["result"])
+            word_snapshot = protocol.as_json_object(word_reply["result"])
+            assert next_snapshot is not None and word_snapshot is not None
+            assert next_snapshot["request_id"] != word_snapshot["request_id"]
+            await asyncio.to_thread(translator.partials[word_text], RESULT)
+            await asyncio.to_thread(word_job.set_result, RESULT)
+            closed_job = translator.jobs["look up"]
+            assert closed_job.set_running_or_notify_cancel()
+            assert (await word.call("close"))["ok"] is True
+            await asyncio.to_thread(translator.partials["look up"], RESULT)
+            await asyncio.to_thread(closed_job.set_result, RESULT)
+            assert (await word.call("close"))["ok"] is True
+            assert _translate_events(word) == [
+                ("begin", word_text),
+                ("begin", "look up"),
+            ]
+
+            history = protocol.as_json_object(
+                (await main.call("history.list"))["result"]
+            )
+            assert history is not None and isinstance(history["items"], list)
+            assert [
+                item["text"] for item in history["items"] if isinstance(item, dict)
+            ] == [phrase, "bank"]
+            assert _translate_events(main) == []
+            assert (await old.call("copy_all"))["ok"] is True
+            assert _translate_events(old) == [("begin", "bank"), ("final", "bank")]
+
+    asyncio.run(scenario())
+
+
+def test_buffered_history_request_burst_keeps_shared_connection() -> None:
+    async def scenario() -> None:
+        async with asyncio.timeout(5), _serve() as server, _connect(server) as main:
+            # A burst of completed windows can ask the AppModel socket for history.
+            # Put all frames on the socket before awaiting any of their responses.
+            requests = [await main.send("history.list") for _ in range(24)]
+            for request_id in requests:
+                response = await main.receive(request_id)
+                assert response == {
+                    "id": request_id,
+                    "ok": True,
+                    "result": {"items": []},
+                }
+            assert (await main.call("ping"))["ok"] is True
+
+    asyncio.run(scenario())
+
+
+def test_windows_translate_while_shared_anki_status_is_pending() -> None:
+    async def scenario() -> None:
+        anki = _AnkiStatusProbe()
+        runtime = AsyncRuntime()
+        runtime.start()
+        try:
+            async with (
+                asyncio.timeout(5),
+                _serve(anki=cast(AnkiPort, anki), runtime=runtime) as server,
+                _connect(server) as main,
+            ):
+                requests = [await main.send("anki.status") for _ in range(4)]
+                history_request = await main.send("history.list")
+                async with (
+                    _connect(server, window=True) as word,
+                    _connect(server, window=True) as phrase,
+                ):
+                    replies = await asyncio.gather(
+                        word.call("translate", text="look"),
+                        phrase.call("translate", text="look up"),
+                    )
+                    assert all(reply["ok"] is True for reply in replies)
+                    assert _translate_events(word)[-1] == ("final", "look")
+                    assert _translate_events(phrase)[-1] == ("final", "look up")
+                    assert not anki.reply.done()
+                    assert anki.calls == 1
+
+                anki.reply.set_result(AnkiListResult(items=[], error="unavailable"))
+                for request_id in requests:
+                    status = protocol.as_json_object(
+                        (await main.receive(request_id))["result"]
+                    )
+                    assert status is not None and status["available"] is False
+                history = protocol.as_json_object(
+                    (await main.receive(history_request))["result"]
+                )
+                assert history is not None and isinstance(history["items"], list)
+                assert len(history["items"]) == 2
+        finally:
+            runtime.stop()
+
+    asyncio.run(scenario())
+
+
 def test_closing_one_window_preserves_a_shared_lookup_until_last_subscriber() -> None:
     async def scenario() -> None:
         translator = _DeferredTranslator()
@@ -352,10 +548,87 @@ def test_closing_one_window_preserves_a_shared_lookup_until_last_subscriber() ->
             assert (await second.call("copy_all"))["ok"] is True
             assert _translate_events(second) == [("begin", "bank"), ("final", "bank")]
             await second.call("translate", text="left")
+            disconnected = translator.jobs["left"]
             await second.close()
             async with asyncio.timeout(2):
-                while not translator.jobs["left"].cancelled():
+                while not disconnected.cancelled():
                     await asyncio.sleep(0.01)
+            async with _connect(server, window=True) as reopened:
+                await reopened.call("translate", text="left")
+                assert translator.jobs["left"] is not disconnected
+                translator.jobs["left"].set_result(RESULT)
+                assert (await reopened.call("copy_all"))["ok"] is True
+                assert _translate_events(reopened) == [
+                    ("begin", "left"),
+                    ("final", "left"),
+                ]
+                history = protocol.as_json_object(
+                    (await reopened.call("history.list"))["result"]
+                )
+                assert history is not None and isinstance(history["items"], list)
+                assert [
+                    item["text"] for item in history["items"] if isinstance(item, dict)
+                ] == ["left", "bank"]
+
+    asyncio.run(scenario())
+
+
+def test_shared_inflight_lookup_finishes_and_is_reused_from_real_result_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        runtime = AsyncRuntime()
+        translator = translation_service.TranslationService(runtime, ResultCache())
+        reply: Future[TranslationResult] = Future()
+        provider_calls: asyncio.Queue[str] = asyncio.Queue()
+
+        async def translate(
+            text: str, _source_lang: str, _target_lang: str, **_kwargs: object
+        ) -> TranslationResult:
+            loop.call_soon_threadsafe(provider_calls.put_nowait, text)
+            return await asyncio.wrap_future(reply)
+
+        monkeypatch.setattr(translation_service, "translate_async", translate)
+        runtime.start()
+        try:
+            async with (
+                asyncio.timeout(5),
+                _serve(translator, daemon_dispatch=True) as server,
+                _connect(server, window=True) as first,
+                _connect(server, window=True) as second,
+            ):
+                await first.call("translate", text="café")
+                assert await provider_calls.get() == "café"
+                await second.call("translate", text="café")
+                await first.close()
+                while server.client_count != 1:
+                    await asyncio.sleep(0.01)
+                assert not reply.done()
+                reply.set_result(RESULT)
+                final = protocol.as_json_object((await second.receive_final())["state"])
+                assert final is not None and final["original_raw"] == "café"
+
+                async with _connect(server, window=True) as cached:
+                    cached_reply = protocol.as_json_object(
+                        (await cached.call("translate", text="café"))["result"]
+                    )
+                    assert cached_reply is not None and cached_reply["state"] == final
+                    assert _translate_events(cached) == [("final", "café")]
+                    assert provider_calls.empty()
+                    history = protocol.as_json_object(
+                        (await cached.call("history.list"))["result"]
+                    )
+                    assert history is not None and isinstance(history["items"], list)
+                    assert len(history["items"]) == 1
+        finally:
+            await asyncio.wait_for(
+                asyncio.wrap_future(
+                    asyncio.run_coroutine_threadsafe(translator.close(), runtime.loop)
+                ),
+                timeout=2,
+            )
+            runtime.stop()
 
     asyncio.run(scenario())
 

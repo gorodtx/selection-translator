@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from concurrent.futures import Future
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import json
 from pathlib import Path
 import tempfile
@@ -39,7 +39,13 @@ from desktop_app.platform.macos.ipc.protocol import (
 )
 from desktop_app.platform.macos.ipc.server import IpcServer
 from desktop_app.platform.macos.session import BackendSession, SessionError
-from translate_logic.models import Example, FieldValue, TranslationResult
+from translate_logic.models import (
+    Example,
+    FieldValue,
+    LexicalInfo,
+    SourceToggles,
+    TranslationResult,
+)
 
 # --- protocol ------------------------------------------------------------------
 
@@ -299,6 +305,56 @@ def test_session_reuses_current_result_for_same_text() -> None:
     assert translator.calls == ["time"]
     assert _phases(events) == [Phase.FINAL]
     assert snapshot.state.translation == "время"
+
+
+def test_session_reused_result_after_cancel_can_refresh_examples() -> None:
+    translator = _FakeTranslator(
+        final=_result("время", "Time flies."),
+        refresh_pool=(Example("Time heals everything."),),
+    )
+    session, _, _ = _build_session(translator)
+    first = session.translate("time")
+    session.cancel()
+    second = session.translate("time")
+    changed: list[bool] = []
+
+    session.refresh_examples(lambda _snapshot, did_change: changed.append(did_change))
+
+    assert translator.calls == ["time"]
+    assert second.entry_id == first.entry_id
+    assert changed == [True]
+    assert not session.snapshot().state.refreshing_examples
+
+
+def test_session_disabled_sources_cannot_return_a_previous_entry() -> None:
+    translator = _FakeTranslator(
+        final=replace(_result("время"), lexical=LexicalInfo(headword="time"))
+    )
+    session, _, _ = _build_session(translator)
+    first = session.translate("time")
+    assert first.entry_id is not None and first.lexical is not None
+    session.use_config(
+        replace(
+            session.config,
+            sources=SourceToggles(
+                apple_dictionary=False,
+                apple_translation=False,
+                google=False,
+                cambridge=False,
+                offline_examples=False,
+                definitions_pack=False,
+            ),
+        )
+    )
+
+    second = session.translate("look up")
+
+    assert second.state.original_raw == "look up"
+    assert second.entry_id is None and second.lexical is None
+    with pytest.raises(SessionError, match="No active translation"):
+        session.copy_all_text()
+    assert translator.calls == ["time"]
+    assert [item.text for item in session.history()] == ["time"]
 
 
 def test_session_rejects_text_without_english() -> None:
