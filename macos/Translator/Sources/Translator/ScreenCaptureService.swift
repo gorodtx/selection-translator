@@ -12,13 +12,14 @@ enum ScreenCapturePermission {
     }
 
     static func advance(
-        defaults: UserDefaults, confirm: (Bool) -> Bool, requestAccess: () -> Bool
+        defaults: UserDefaults, build: String = PermissionPrompt.currentBuild,
+        confirm: (Bool) -> Bool, requestAccess: () -> Bool
     ) -> NextStep {
-        let key = "screenCapturePermissionRequested"
-        let alreadyRequested = defaults.bool(forKey: key)
+        let prompt = PermissionPrompt.screenCapture
+        let alreadyRequested = prompt.wasRequested(in: defaults, build: build)
         guard confirm(alreadyRequested) else { return .none }
         if alreadyRequested { return .openSettings }
-        defaults.set(true, forKey: key)
+        prompt.record(in: defaults, build: build)
         return requestAccess() ? .retryCapture : .none
     }
 
@@ -28,7 +29,7 @@ enum ScreenCapturePermission {
         let use = "When you press the shortcut, Translator takes one screenshot of the display under your pointer. "
             + "It reads the text on your Mac and keeps the image in memory until you exit. Only the image is captured."
         let next = alreadyRequested
-            ? "To turn this on, allow Translator under Screen & System Audio Recording in System Settings."
+            ? "Allow Translator under Screen & System Audio Recording. If it’s already enabled, remove the old entry and add Translator again. Reopen Translator if macOS asks."
             : "macOS calls this permission Screen & System Audio Recording."
         alert.informativeText = "\(use)\n\n\(next)"
         alert.addButton(withTitle: alreadyRequested ? "Open System Settings" : "Continue")

@@ -280,7 +280,7 @@ public enum SetupPlanner {
         return SetupStep(
             id: .accessibility,
             title: "Accessibility",
-            detail: "Needed for the shortcut. Until then, use Services on any selected text.",
+            detail: "Needed for the shortcut. If Translator is already enabled in System Settings, remove that entry and add Translator again. You can still translate selected text from Services.",
             state: .actionNeeded,
             isOptional: false,
             action: .grantAccessibility,

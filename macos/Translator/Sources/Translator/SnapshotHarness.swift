@@ -688,10 +688,17 @@ final class SnapshotRunner {
             return
         }
         defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(true, forKey: PermissionPrompt.accessibility.rawValue)
+        defaults.set(true, forKey: PermissionPrompt.screenCapture.rawValue)
+        let initialBuild = "build:initial"
+        let updatedBuild = "build:updated"
+        let accessibility = PermissionPrompt.accessibility
+        let legacyAccessibilityIgnored = !accessibility.wasRequested(in: defaults, build: initialBuild)
+        accessibility.record(in: defaults, build: initialBuild)
         var attempts = 0
         var previouslyRequested: [Bool] = []
-        func advance(confirmed: Bool, granted: Bool) -> ScreenCapturePermission.NextStep {
-            ScreenCapturePermission.advance(defaults: defaults, confirm: { alreadyRequested in
+        func advance(build: String, confirmed: Bool, granted: Bool) -> ScreenCapturePermission.NextStep {
+            ScreenCapturePermission.advance(defaults: defaults, build: build, confirm: { alreadyRequested in
                 previouslyRequested.append(alreadyRequested)
                 return confirmed
             }, requestAccess: {
@@ -699,13 +706,14 @@ final class SnapshotRunner {
                 return granted
             })
         }
-        let cancelled = advance(confirmed: false, granted: false)
-        let denied = advance(confirmed: true, granted: false)
-        let retry = advance(confirmed: true, granted: false)
-        defaults.removePersistentDomain(forName: suite)
-        let granted = advance(confirmed: true, granted: true)
+        let cancelled = advance(build: initialBuild, confirmed: false, granted: false)
+        let denied = advance(build: initialBuild, confirmed: true, granted: false)
+        let retry = advance(build: initialBuild, confirmed: true, granted: false)
+        let granted = advance(build: updatedBuild, confirmed: true, granted: true)
         let matches = cancelled == .none && denied == .none && retry == .openSettings && granted == .retryCapture
             && attempts == 2 && previouslyRequested == [false, false, true, false]
+            && legacyAccessibilityIgnored && accessibility.wasRequested(in: defaults, build: initialBuild)
+            && !accessibility.wasRequested(in: defaults, build: updatedBuild)
         NSLog("PROBE screen-capture-permission-flow %@", matches ? "PASS" : "FAIL")
     }
 

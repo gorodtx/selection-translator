@@ -218,6 +218,7 @@ private func step(_ plan: SetupPlan, _ id: SetupStepID) -> SetupStep {
         #expect(accessibility.action == .grantAccessibility)
         // Without it the shortcut is dead but Services is not, and the row says so.
         #expect(accessibility.detail.contains("Services"))
+        #expect(accessibility.detail.contains("remove that entry and add Translator again"))
         #expect(result.blocking.map(\.id) == [.accessibility])
     }
 

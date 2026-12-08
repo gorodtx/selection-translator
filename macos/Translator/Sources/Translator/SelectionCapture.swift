@@ -29,9 +29,12 @@ enum SelectionCapture {
 
     private static var lastTrustReport: String?
 
-    /// Prompts for the Accessibility grant (system dialog, once per app build).
+    /// Ask macOS from an explicit setup or shortcut action.
     @discardableResult
     static func requestTrust() -> Bool {
+        guard !AppDefaults.isIsolated else { return false }
+        if isTrusted { return true }
+        PermissionPrompt.accessibility.record(in: AppDefaults.store)
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         return AXIsProcessTrustedWithOptions(options)
     }
@@ -41,10 +44,9 @@ enum SelectionCapture {
     /// not produce a new prompt on every launch. Explicit setup/shortcut actions can
     /// still request it later.
     static func requestInitialTrust() {
-        let key = "accessibilityPermissionRequested"
-        guard !AppDefaults.isIsolated, !AppDefaults.store.bool(forKey: key) else { return }
-        AppDefaults.store.set(true, forKey: key)
-        if !isTrusted { requestTrust() }
+        guard !AppDefaults.isIsolated,
+              !PermissionPrompt.accessibility.wasRequested(in: AppDefaults.store) else { return }
+        requestTrust()
     }
 
     static func openAccessibilitySettings() {
