@@ -64,6 +64,7 @@ class AnkiUpsertCoordinator:
             result,
             examples_override=examples_override,
         )
+        self._prepare_future = future
         future.add_done_callback(
             lambda done: self._dispatch(
                 lambda: self._apply_prepare_result(
@@ -76,7 +77,6 @@ class AnkiUpsertCoordinator:
                 )
             )
         )
-        self._prepare_future = future
 
     def apply_upsert(
         self,
@@ -145,7 +145,11 @@ class AnkiUpsertCoordinator:
         notify: Callable[[Notification], None],
     ) -> None:
         del set_anki_available
-        if request_id != self._anki_request_id or not is_request_active(request_id):
+        if (
+            future is not self._prepare_future
+            or request_id != self._anki_request_id
+            or not is_request_active(request_id)
+        ):
             return
         if future.cancelled():
             return

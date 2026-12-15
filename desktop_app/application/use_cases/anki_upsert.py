@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
+from desktop_app.config import AnkiConfig
+
 
 class AnkiFieldAction(Enum):
     KEEP_EXISTING = "keep_existing"
@@ -37,6 +39,8 @@ class AnkiUpsertMatch:
 class AnkiUpsertPreview:
     values: AnkiUpsertValues
     matches: tuple[AnkiUpsertMatch, ...]
+    config: AnkiConfig
+    deck_id: int | None = None
     available_fields: tuple[str, ...] = ()
 
 

@@ -52,11 +52,18 @@ class Note:
     model: str
     deck: str
     fields: dict[str, str]
+    other_decks: tuple[str, ...] = ()
+    filtered_deck: str | None = None
+
+    @property
+    def card_decks(self) -> tuple[str, ...]:
+        return (self.deck, *self.other_decks)
 
 
 @dataclass
 class FakeAnkiState:
     decks: list[str] = field(default_factory=lambda: ["Default", "English"])
+    deck_ids: dict[str, int] = field(default_factory=dict)
     models: dict[str, list[str]] = field(default_factory=lambda: {})
     notes: dict[int, Note] = field(default_factory=lambda: {})
     media: dict[str, bytes] = field(default_factory=lambda: {})
@@ -64,15 +71,35 @@ class FakeAnkiState:
     fail_action: str | None = None
     next_id: int = 1500000000000
 
-    def add_note(self, deck: str, model: str, fields: dict[str, str]) -> int:
-        for note in self.notes.values():
-            first = next(iter(note.fields.values()), "")
-            if note.model == model and first == next(iter(fields.values()), ""):
-                raise DuplicateNote
+    def add_note(
+        self, deck: str, model: str, fields: dict[str, str], options: JsonObject
+    ) -> int:
+        if options.get("allowDuplicate") is not True:
+            scope = _as_object(options.get("duplicateScopeOptions"))
+            scope_deck = _as_str(scope.get("deckName")) or deck
+            for note in self.notes.values():
+                if options.get("duplicateScope") == "deck" and not any(
+                    name == scope_deck
+                    or (
+                        scope.get("checkChildren") is True
+                        and name.startswith(f"{scope_deck}::")
+                    )
+                    for name in note.card_decks
+                ):
+                    continue
+                first = next(iter(note.fields.values()), "")
+                if note.model == model and first == next(iter(fields.values()), ""):
+                    raise DuplicateNote
         note_id = self.next_id
         self.next_id += 1
         self.notes[note_id] = Note(note_id, model, deck, dict(fields))
         return note_id
+
+    def current_deck_ids(self) -> dict[str, int]:
+        for deck in self.decks:
+            if deck not in self.deck_ids:
+                self.deck_ids[deck] = max(self.deck_ids.values(), default=0) + 1
+        return {deck: self.deck_ids[deck] for deck in self.decks}
 
 
 class DuplicateNote(Exception):
@@ -120,6 +147,8 @@ class _Handler(BaseHTTPRequestHandler):
         state = self.state
         if action == "deckNames":
             return list(state.decks)
+        if action == "deckNamesAndIds":
+            return {name: deck_id for name, deck_id in state.current_deck_ids().items()}
         if action == "modelNames":
             return list(state.models)
         if action == "modelFieldNames":
@@ -139,8 +168,11 @@ class _Handler(BaseHTTPRequestHandler):
             return None
         if action == "findNotes":
             query = _as_str(params.get("query"))
+            deck_ids = state.current_deck_ids()
             return [
-                note.note_id for note in state.notes.values() if _matches(note, query)
+                note.note_id
+                for note in state.notes.values()
+                if _matches(note, query, deck_ids)
             ]
         if action == "notesInfo":
             ids = [_as_int(item) for item in _as_list(params.get("notes"))]
@@ -164,6 +196,7 @@ class _Handler(BaseHTTPRequestHandler):
                 _as_str(note.get("deckName")),
                 _as_str(note.get("modelName")),
                 {name: _as_str(value) for name, value in fields.items()},
+                _as_object(note.get("options")),
             )
         if action == "updateNoteFields":
             note = _as_object(params.get("note"))
@@ -192,22 +225,38 @@ class _Handler(BaseHTTPRequestHandler):
 _QUERY_TOKEN = re.compile(r'(\w+):"((?:[^"\\]|\\.)*)"|(\w+):(\S+)')
 
 
-def _matches(note: Note, query: str) -> bool:
+def _matches(note: Note, query: str, deck_ids: dict[str, int]) -> bool:
     """Anki search syntax, the subset the client emits.
 
     Queries look like `deck:"English" note:"Translator" word:"bank"`, so the
     quotes must be parsed, not stripped: splitting on whitespace first turns
     `note:"Translator"` into an empty value and matches nothing.
     """
+    outside = re.fullmatch(r"nid:([0-9,]+) \(-did:([0-9]+) or deck:filtered\)", query)
+    if outside is not None:
+        return str(note.note_id) in outside[1].split(",") and (
+            note.filtered_deck is not None
+            or any(deck_ids.get(name) != int(outside[2]) for name in note.card_decks)
+        )
     for match in _QUERY_TOKEN.finditer(query):
         key = match.group(1) or match.group(3)
         value = match.group(2) if match.group(1) else match.group(4)
-        value = value.replace('\\"', '"').replace("\\\\", "\\")
+        value = re.sub(r'\\(["\\*_])', r"\1", value)
         if key == "note":
-            if note.model != value:
+            if note.model.casefold() != value.casefold():
                 return False
         elif key == "deck":
-            if note.deck != value:
+            if not any(
+                name == value or name.startswith(f"{value}::")
+                for name in note.card_decks
+            ):
+                return False
+        elif key == "did":
+            decks = (*note.card_decks, note.filtered_deck or "")
+            if not any(deck_ids.get(name) == int(value) for name in decks):
+                return False
+        elif key == "nid":
+            if str(note.note_id) not in value.split(","):
                 return False
         elif note.fields.get(key, "") != value:
             return False

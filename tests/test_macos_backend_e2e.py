@@ -135,15 +135,28 @@ class _Anki:
         self.first_reply: Future[AnkiAddResult] = Future()
         self.adds: list[tuple[str, str, str]] = []
 
-    def find_notes(self, query: str) -> Future[AnkiIdListResult]:
-        del query
+    def find_deck_notes(
+        self,
+        deck: str,
+        model: str,
+        *,
+        note_ids: tuple[int, ...] = (),
+        expected_deck_id: int | None = None,
+    ) -> Future[AnkiIdListResult]:
+        del deck, model, note_ids, expected_deck_id
         result: Future[AnkiIdListResult] = Future()
-        result.set_result(AnkiIdListResult(items=[], error=None))
+        result.set_result(AnkiIdListResult(items=[], error=None, deck_id=1))
         return result
 
     def add_note(
-        self, deck: str, model: str, fields: dict[str, str]
+        self,
+        deck: str,
+        model: str,
+        fields: dict[str, str],
+        *,
+        expected_deck_id: int | None = None,
     ) -> Future[AnkiAddResult]:
+        assert expected_deck_id == 1
         self.adds.append((deck, model, fields["Word"]))
         if len(self.adds) == 1:
             self.started.set()

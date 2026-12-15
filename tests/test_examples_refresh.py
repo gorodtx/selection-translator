@@ -36,7 +36,9 @@ def test_history_store_assigns_entry_id_and_initial_examples_state() -> None:
         Example("Two."),
         Example("Three."),
     )
-    assert item.examples_state.collected_examples == item.examples_state.visible_examples
+    assert (
+        item.examples_state.collected_examples == item.examples_state.visible_examples
+    )
 
 
 def test_example_refresh_rotates_examples_without_full_translate() -> None:
@@ -259,8 +261,15 @@ class _PreviewOnlyAnkiService:
         del model
         raise AssertionError("not used")
 
-    def find_notes(self, query: str) -> Future[AnkiIdListResult]:
-        del query
+    def find_deck_notes(
+        self,
+        deck: str,
+        model: str,
+        *,
+        note_ids: tuple[int, ...] = (),
+        expected_deck_id: int | None = None,
+    ) -> Future[AnkiIdListResult]:
+        del deck, model, note_ids, expected_deck_id
         future: Future[AnkiIdListResult] = Future()
         future.set_result(AnkiIdListResult(items=[], error=None))
         return future
@@ -274,8 +283,10 @@ class _PreviewOnlyAnkiService:
         deck: str,
         model: str,
         fields: dict[str, str],
+        *,
+        expected_deck_id: int | None = None,
     ) -> Future[AnkiAddResult]:
-        del deck, model, fields
+        del deck, model, fields, expected_deck_id
         raise AssertionError("not used")
 
     def update_note_fields(

@@ -119,9 +119,16 @@ class AnkiService:
         )
         return self._register_list_future(future)
 
-    def find_notes(self, query: str) -> Future[AnkiIdListResult]:
+    def find_deck_notes(
+        self,
+        deck: str,
+        model: str,
+        *,
+        note_ids: tuple[int, ...] = (),
+        expected_deck_id: int | None = None,
+    ) -> Future[AnkiIdListResult]:
         future: Future[AnkiIdListResult] = asyncio.run_coroutine_threadsafe(
-            self._find_notes_async(query),
+            self._find_deck_notes_async(deck, model, note_ids, expected_deck_id),
             self.runtime.loop,
         )
         return self._register_id_future(future)
@@ -141,10 +148,15 @@ class AnkiService:
         return self._register_schema_future(future)
 
     def add_note(
-        self, deck: str, model: str, fields: dict[str, str]
+        self,
+        deck: str,
+        model: str,
+        fields: dict[str, str],
+        *,
+        expected_deck_id: int | None = None,
     ) -> Future[AnkiAddResult]:
         future: Future[AnkiAddResult] = asyncio.run_coroutine_threadsafe(
-            self._add_note_async(deck, model, fields),
+            self._add_note_async(deck, model, fields, expected_deck_id),
             self.runtime.loop,
         )
         return self._register_add_future(future)
@@ -158,7 +170,9 @@ class AnkiService:
         )
         return self._register_update_future(future)
 
-    def store_media_path(self, local_path: str, filename: str) -> Future[AnkiUpdateResult]:
+    def store_media_path(
+        self, local_path: str, filename: str
+    ) -> Future[AnkiUpdateResult]:
         future: Future[AnkiUpdateResult] = asyncio.run_coroutine_threadsafe(
             self._store_media_path_async(local_path, filename),
             self.runtime.loop,
@@ -300,9 +314,17 @@ class AnkiService:
         client = await self._ensure_client()
         return await client.model_field_names(model)
 
-    async def _find_notes_async(self, query: str) -> AnkiIdListResult:
+    async def _find_deck_notes_async(
+        self,
+        deck: str,
+        model: str,
+        note_ids: tuple[int, ...],
+        expected_deck_id: int | None,
+    ) -> AnkiIdListResult:
         client = await self._ensure_client()
-        return await client.find_notes(query)
+        return await client.find_deck_notes(
+            deck, model, note_ids=note_ids, expected_deck_id=expected_deck_id
+        )
 
     async def _note_details_async(self, note_ids: list[int]) -> AnkiNoteDetailsResult:
         client = await self._ensure_client()
@@ -326,10 +348,16 @@ class AnkiService:
         return AnkiSchemaResult(model=info.model, fields=info.fields, error=None)
 
     async def _add_note_async(
-        self, deck: str, model: str, fields: dict[str, str]
+        self,
+        deck: str,
+        model: str,
+        fields: dict[str, str],
+        expected_deck_id: int | None,
     ) -> AnkiAddResult:
         client = await self._ensure_client()
-        return await client.add_note(deck, model, fields)
+        return await client.add_note(
+            deck, model, fields, expected_deck_id=expected_deck_id
+        )
 
     async def _update_note_fields_async(
         self, note_id: int, fields: dict[str, str]

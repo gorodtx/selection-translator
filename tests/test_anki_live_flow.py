@@ -12,6 +12,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 import json
 from pathlib import Path
+from queue import Queue
 import struct
 import subprocess
 import sys
@@ -26,10 +27,16 @@ from desktop_app.application.use_cases.anki_upsert import (
     AnkiFieldAction,
     AnkiImageAction,
     AnkiUpsertDecision,
+    AnkiUpsertPreview,
 )
+from desktop_app.application.use_cases.anki_upsert_flow import AnkiUpsertCoordinator
 from desktop_app.application.use_cases.settings_flow import SettingsFlow
 from desktop_app.config import AnkiConfig, AnkiFieldMap, AppConfig, LanguageConfig
-from desktop_app.infrastructure.anki import DEFAULT_TIMEOUT_SECONDS, AnkiListResult
+from desktop_app.infrastructure.anki import (
+    DEFAULT_TIMEOUT_SECONDS,
+    AnkiListResult,
+    AnkiUpdateResult,
+)
 from desktop_app.infrastructure.anki.service import AnkiService
 from desktop_app.infrastructure.anki.templates import (
     DEFAULT_BACK_TEMPLATE,
@@ -120,6 +127,273 @@ def test_model_is_created_over_the_wire(anki: tuple[FakeAnkiConnect, AnkiFlow]) 
     assert server.state.models[DEFAULT_MODEL_NAME] == DEFAULT_MODEL_FIELDS
     assert _wait(flow.model_names()).items == [DEFAULT_MODEL_NAME]
     assert _wait(flow.refresh_decks()).items == ["Default", "English"]
+
+
+def _update_selection(*note_ids: int, image: Path | None = None) -> AnkiUpsertDecision:
+    return AnkiUpsertDecision(
+        create_new=False,
+        target_note_ids=note_ids,
+        translation_action=AnkiFieldAction.REPLACE_WITH_SELECTED,
+        definitions_action=AnkiFieldAction.KEEP_EXISTING,
+        examples_action=AnkiFieldAction.KEEP_EXISTING,
+        image_action=AnkiImageAction.REPLACE_WITH_SELECTED,
+        selected_translations=("updated only here",),
+        selected_definitions_en=(),
+        selected_examples_en=(),
+        image_path=str(image) if image is not None else None,
+    )
+
+
+@pytest.mark.parametrize(
+    "deck_a,deck_b",
+    [
+        ("A", "B"),
+        ("Parent", "Parent::Child"),
+        ("Parent::Child", "Parent"),
+        ("current", "filtered"),
+    ],
+)
+def test_same_word_can_be_added_to_each_exact_deck(
+    anki: tuple[FakeAnkiConnect, AnkiFlow], deck_a: str, deck_b: str
+) -> None:
+    server, flow = anki
+    server.state.decks.extend([deck_a, deck_b])
+    server.state.models[DEFAULT_MODEL_NAME] = list(DEFAULT_MODEL_FIELDS)
+    a = AnkiConfig(deck=deck_a, model=DEFAULT_MODEL_NAME, fields=FIELDS)
+    b = AnkiConfig(deck=deck_b, model=DEFAULT_MODEL_NAME, fields=FIELDS)
+    create = anki_decision_from_json({"create_new": True})
+
+    for config in (a, b):
+        preview = _wait(flow.prepare_upsert(config, "bank", _result())).preview
+        assert preview is not None and not preview.matches
+        assert (
+            _wait(flow.apply_upsert(config, "bank", preview, create)).outcome
+            is AnkiOutcome.SUCCESS
+        )
+
+    note_a, note_b = server.state.notes.values()
+    before_b = dict(note_b.fields)
+    assert (note_a.deck, note_b.deck) == (deck_a, deck_b)
+    preview_a = _wait(flow.prepare_upsert(a, "bank", _result())).preview
+    preview_b = _wait(flow.prepare_upsert(b, "bank", _result())).preview
+    assert preview_a is not None and [match.note_id for match in preview_a.matches] == [
+        note_a.note_id
+    ]
+    assert preview_b is not None and [match.note_id for match in preview_b.matches] == [
+        note_b.note_id
+    ]
+
+    for target, preview, decision in (
+        (b, preview_a, _update_selection(note_a.note_id)),
+        (b, preview_b, _update_selection(note_a.note_id, note_b.note_id)),
+    ):
+        assert (
+            _wait(flow.apply_upsert(target, "bank", preview, decision)).outcome
+            is AnkiOutcome.ERROR
+        )
+    assert all(action != "updateNoteFields" for action, _ in server.state.calls)
+
+    duplicate = _wait(flow.apply_upsert(a, "bank", preview_a, create))
+    assert duplicate.outcome is AnkiOutcome.DUPLICATE
+    assert len(server.state.notes) == 2
+    assert (
+        _wait(
+            flow.apply_upsert(a, "bank", preview_a, _update_selection(note_a.note_id))
+        ).outcome
+        is AnkiOutcome.UPDATED
+    )
+    assert note_a.fields["translation"] == "updated only here"
+    assert note_b.fields == before_b
+    adds = [
+        params["note"] for action, params in server.state.calls if action == "addNote"
+    ]
+    for payload, deck in zip(adds, (deck_a, deck_b, deck_a), strict=True):
+        assert isinstance(payload, dict)
+        assert payload["options"] == {
+            "allowDuplicate": False,
+            "duplicateScope": "deck",
+            "duplicateScopeOptions": {"deckName": deck, "checkChildren": False},
+        }
+
+
+def test_concurrent_add_loser_does_not_update_the_winner(
+    anki: tuple[FakeAnkiConnect, AnkiFlow],
+) -> None:
+    server, flow = anki
+    server.state.models[DEFAULT_MODEL_NAME] = list(DEFAULT_MODEL_FIELDS)
+    config = AnkiConfig(deck="English", model=DEFAULT_MODEL_NAME, fields=FIELDS)
+    drafts = [
+        _wait(flow.prepare_upsert(config, "bank", _result())).preview for _ in range(2)
+    ]
+    applies = []
+    for preview, translation in zip(drafts, ("first", "second"), strict=True):
+        assert preview is not None and not preview.matches
+        applies.append(
+            flow.apply_upsert(
+                config,
+                "bank",
+                preview,
+                anki_decision_from_json(
+                    {
+                        "create_new": True,
+                        "selected_translations": [translation],
+                    }
+                ),
+            )
+        )
+    results = [_wait(apply).outcome for apply in applies]
+    assert sorted(result.value for result in results) == ["duplicate", "success"]
+    (note,) = server.state.notes.values()
+    assert note.fields["translation"] == (
+        "first" if results[0] is AnkiOutcome.SUCCESS else "second"
+    )
+    assert all(action != "updateNoteFields" for action, _ in server.state.calls)
+
+
+def test_late_preview_cannot_replace_a_new_deck_choice(
+    anki: tuple[FakeAnkiConnect, AnkiFlow],
+) -> None:
+    server, flow = anki
+    server.state.models[DEFAULT_MODEL_NAME] = list(DEFAULT_MODEL_FIELDS)
+    callbacks: Queue[Callable[[], None]] = Queue()
+    coordinator = AnkiUpsertCoordinator(anki_flow=flow, dispatch=callbacks.put)
+    ready: list[AnkiUpsertPreview] = []
+
+    def prepare(deck: str) -> Callable[[], None]:
+        coordinator.prepare_upsert(
+            request_id=1,
+            config=AnkiConfig(deck=deck, model=DEFAULT_MODEL_NAME, fields=FIELDS),
+            original_text="bank",
+            result=_result(),
+            examples_override=None,
+            is_request_active=lambda _: True,
+            on_ready=ready.append,
+            set_anki_available=lambda _: None,
+            notify=lambda _: pytest.fail("Preview failed"),
+        )
+        return callbacks.get(timeout=5)
+
+    first = prepare("Default")
+    second = prepare("English")
+    third = prepare("Default")
+    third()
+    second()
+    first()
+    assert [preview.config.deck for preview in ready] == ["Default"]
+
+
+@pytest.mark.parametrize(
+    "change", ["shared", "child", "moved", "recreated", "filtered"]
+)
+def test_apply_rechecks_membership_after_preview(
+    anki: tuple[FakeAnkiConnect, AnkiFlow], change: str
+) -> None:
+    server, flow = anki
+    server.state.decks.extend(["English::Child", "Review"])
+    server.state.models[DEFAULT_MODEL_NAME] = list(DEFAULT_MODEL_FIELDS)
+    config = AnkiConfig(deck="English", model=DEFAULT_MODEL_NAME, fields=FIELDS)
+    _wait(flow.add_note(config, "bank", _result(), lambda _: None))
+    (note,) = server.state.notes.values()
+    original = dict(note.fields)
+    preview = _wait(flow.prepare_upsert(config, "bank", _result())).preview
+    assert preview is not None and preview.matches
+
+    if change == "shared":
+        note.other_decks = ("Default",)
+    elif change == "child":
+        note.deck = "English::Child"
+    elif change == "moved":
+        note.deck = "Default"
+    elif change == "filtered":
+        note.filtered_deck = "Review"
+    else:
+        server.state.deck_ids["English"] += 100
+
+    if change in {"shared", "filtered"}:
+        conflict = _wait(flow.prepare_upsert(config, "bank", _result()))
+        assert conflict.preview is None and conflict.error is not None
+        assert "another deck or a filtered deck" in (conflict.error.message or "")
+        different_word = _wait(flow.prepare_upsert(config, "shore", _result())).preview
+        assert different_word is not None and not different_word.matches
+
+    result = _wait(
+        flow.apply_upsert(config, "bank", preview, _update_selection(note.note_id))
+    )
+    assert result.outcome is AnkiOutcome.ERROR
+    assert note.fields == original
+    assert all(action != "updateNoteFields" for action, _ in server.state.calls)
+
+
+def test_apply_rechecks_membership_after_media_upload(
+    anki: tuple[FakeAnkiConnect, AnkiFlow],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    server, flow = anki
+    server.state.models[DEFAULT_MODEL_NAME] = list(DEFAULT_MODEL_FIELDS)
+    config = AnkiConfig(deck="English", model=DEFAULT_MODEL_NAME, fields=FIELDS)
+    _wait(flow.add_note(config, "bank", _result(), lambda _: None))
+    (note,) = server.state.notes.values()
+    original = dict(note.fields)
+    preview = _wait(flow.prepare_upsert(config, "bank", _result())).preview
+    assert preview is not None and preview.matches
+
+    store = AnkiService.store_media_path
+
+    def store_after_move(
+        service: AnkiService, path: str, filename: str
+    ) -> Future[AnkiUpdateResult]:
+        note.deck = "Default"
+        return store(service, path, filename)
+
+    monkeypatch.setattr(AnkiService, "store_media_path", store_after_move)
+    decision = _update_selection(note.note_id, image=_png(tmp_path / "shot.png"))
+    result = _wait(flow.apply_upsert(config, "bank", preview, decision))
+    assert result.outcome is AnkiOutcome.ERROR
+    assert note.fields == original
+    assert any(action == "storeMediaFile" for action, _ in server.state.calls)
+    assert all(action != "updateNoteFields" for action, _ in server.state.calls)
+
+
+@pytest.mark.parametrize("with_image", [False, True])
+def test_add_rejects_recreated_deck(
+    anki: tuple[FakeAnkiConnect, AnkiFlow],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    with_image: bool,
+) -> None:
+    server, flow = anki
+    server.state.models[DEFAULT_MODEL_NAME] = list(DEFAULT_MODEL_FIELDS)
+    config = AnkiConfig(deck="English", model=DEFAULT_MODEL_NAME, fields=FIELDS)
+    preview = _wait(flow.prepare_upsert(config, "bank", _result())).preview
+    assert preview is not None and not preview.matches
+    image_path = None
+
+    def replace_deck() -> None:
+        server.state.deck_ids[config.deck] += 100
+
+    if with_image:
+        image_path = str(_png(tmp_path / "shot.png"))
+        store = AnkiService.store_media_path
+
+        def store_after_deck_replacement(
+            service: AnkiService, path: str, filename: str
+        ) -> Future[AnkiUpdateResult]:
+            replace_deck()
+            return store(service, path, filename)
+
+        monkeypatch.setattr(
+            AnkiService, "store_media_path", store_after_deck_replacement
+        )
+    else:
+        replace_deck()
+
+    decision = anki_decision_from_json({"create_new": True, "image_path": image_path})
+    result = _wait(flow.apply_upsert(config, "bank", preview, decision))
+    assert result.outcome is AnkiOutcome.ERROR
+    assert "deck changed" in (result.message or "")
+    assert not server.state.notes
+    assert all(action != "addNote" for action, _ in server.state.calls)
 
 
 def test_add_then_duplicate_then_merge_and_image(
