@@ -309,13 +309,12 @@ struct AnkiUpsertSheet: View {
         return Picker("Deck", selection: Binding(
             get: { current },
             set: { deck in
-                guard deck != current else { return }
+                guard deck != current, !isApplying else { return }
                 draftDeck = deck
                 model.app.settings.anki.deck = deck
-                Task {
-                    await model.app.selectDeck(deck)
-                    prepare()
-                }
+                // Invalidate the old preview before an Add or Update can use it.
+                // Preparation saves the deck along with the existing note type and fields.
+                prepare()
             }
         )) {
             if current.isEmpty { Text("None").tag("") }
@@ -323,7 +322,7 @@ struct AnkiUpsertSheet: View {
         }
         .labelsHidden()
         .fixedSize()
-        .disabled(model.app.ankiDecks.isEmpty)
+        .disabled(model.app.ankiDecks.isEmpty || isApplying)
         .help(model.app.ankiDecks.isEmpty ? "Anki hasn’t listed its decks. Is Anki running?" : "The deck the note goes to.")
     }
 
@@ -542,6 +541,7 @@ struct AnkiUpsertSheet: View {
     }
 
     private func finishPreparing(_ token: UUID) async {
+        guard token == preparation else { return }
         async let status: Void = model.app.refreshAnkiStatus()
         if draftDeck?.isEmpty != false { draftDeck = model.app.settings.anki.deck }
         if draftNoteType?.isEmpty != false { draftNoteType = model.app.settings.anki.model }

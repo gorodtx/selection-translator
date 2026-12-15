@@ -67,12 +67,24 @@ class AnkiPort(Protocol):
 
     def model_field_names(self, model: str) -> Future[AnkiListResult]: ...
 
-    def find_notes(self, query: str) -> Future[AnkiIdListResult]: ...
+    def find_deck_notes(
+        self,
+        deck: str,
+        model: str,
+        *,
+        note_ids: tuple[int, ...] = (),
+        expected_deck_id: int | None = None,
+    ) -> Future[AnkiIdListResult]: ...
 
     def note_details(self, note_ids: list[int]) -> Future[AnkiNoteDetailsResult]: ...
 
     def add_note(
-        self, deck: str, model: str, fields: dict[str, str]
+        self,
+        deck: str,
+        model: str,
+        fields: dict[str, str],
+        *,
+        expected_deck_id: int | None = None,
     ) -> Future[AnkiAddResult]: ...
 
     def update_note_fields(

@@ -27,6 +27,7 @@ class AnkiListResult:
 class AnkiIdListResult:
     items: list[int]
     error: str | None
+    deck_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +96,65 @@ class AnkiClient:
         response = await self._request("findNotes", {"query": query})
         return _coerce_id_list_response(response)
 
+    async def find_deck_notes(
+        self,
+        deck: str,
+        model: str,
+        *,
+        note_ids: tuple[int, ...] = (),
+        expected_deck_id: int | None = None,
+    ) -> AnkiIdListResult:
+        deck_id, error = await self._resolve_deck_id(deck, expected_deck_id)
+        if deck_id is None:
+            return AnkiIdListResult([], error)
+
+        model_name = _escape_search_value(model)
+        # did: matches this deck ID only. deck: also includes descendants and has
+        # reserved names such as 'current'.
+        query = f'did:{deck_id} note:"{model_name}"'
+        if not note_ids:
+            found = await self.find_notes(query)
+            return AnkiIdListResult(found.items, found.error, deck_id)
+
+        selection = "nid:" + ",".join(map(str, note_ids))
+        found = await self.find_notes(f"{query} {selection}")
+        if found.error is not None:
+            return found
+        if set(found.items) != set(note_ids):
+            return AnkiIdListResult(
+                [], "The selected notes changed deck or note type. Reopen Add to Anki."
+            )
+
+        # findNotes returns a note when any of its cards matches. Updating its
+        # fields would change every card, including ones outside the chosen deck.
+        # did: also matches original deck IDs, so treat cards in filtered decks
+        # as ambiguous rather than updating them through their temporary deck.
+        outside = await self.find_notes(
+            f"{selection} (-did:{deck_id} or deck:filtered)"
+        )
+        if outside.error is not None:
+            return outside
+        if outside.items:
+            return AnkiIdListResult(
+                [],
+                "A selected note has cards in another deck or a filtered deck. Its fields were not updated.",
+            )
+        return AnkiIdListResult(found.items, None, deck_id)
+
+    async def _resolve_deck_id(
+        self, deck: str, expected_deck_id: int | None
+    ) -> tuple[int | None, str | None]:
+        decks = await self._request("deckNamesAndIds", None)
+        if decks.error is not None:
+            return None, decks.error
+        deck_ids = _coerce_dict(decks.result)
+        deck_id = None if deck_ids is None else deck_ids.get(deck)
+        if type(deck_id) is not int or deck_id <= 0:
+            return None, "The selected Anki deck could not be found."
+        if expected_deck_id is not None and deck_id != expected_deck_id:
+            return None, "The selected Anki deck changed. Reopen Add to Anki."
+        return deck_id, None
+
     async def notes_info(self, note_ids: list[int]) -> AnkiNoteInfoResult:
         if not note_ids:
             return AnkiNoteInfoResult(info=None, error="No notes found.")
@@ -112,12 +172,23 @@ class AnkiClient:
         deck: str,
         model: str,
         fields: dict[str, str],
+        *,
+        expected_deck_id: int | None = None,
     ) -> AnkiAddResult:
         payload: dict[str, object] = {
             "deckName": deck,
             "modelName": model,
             "fields": fields,
+            "options": {
+                "allowDuplicate": False,
+                "duplicateScope": "deck",
+                "duplicateScopeOptions": {"deckName": deck, "checkChildren": False},
+            },
         }
+        if expected_deck_id is not None:
+            deck_id, error = await self._resolve_deck_id(deck, expected_deck_id)
+            if deck_id is None:
+                return AnkiAddResult(success=False, error=error, note_id=None)
         response = await self._request("addNote", {"note": payload})
         if response.error is not None:
             return AnkiAddResult(success=False, error=response.error, note_id=None)
@@ -262,9 +333,22 @@ def _coerce_list_response(response: AnkiResponse) -> AnkiListResult:
 def _coerce_id_list_response(response: AnkiResponse) -> AnkiIdListResult:
     if response.error is not None:
         return AnkiIdListResult(items=[], error=response.error)
-    if response.result is not None and _coerce_list(response.result) is None:
+    raw_ids = _coerce_list(response.result)
+    if raw_ids is None:
         return AnkiIdListResult(items=[], error="Invalid AnkiConnect response")
-    return AnkiIdListResult(items=_coerce_int_list(response.result), error=None)
+    ids = [item for item in raw_ids if type(item) is int and item > 0]
+    if len(ids) != len(raw_ids):
+        return AnkiIdListResult(items=[], error="Invalid AnkiConnect response")
+    return AnkiIdListResult(items=ids, error=None)
+
+
+def _escape_search_value(value: str) -> str:
+    return (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("*", r"\*")
+        .replace("_", r"\_")
+    )
 
 
 def _coerce_note_info(response: AnkiResponse) -> AnkiNoteInfoResult:
@@ -329,17 +413,6 @@ def _coerce_str_list(value: object | None) -> list[str]:
     items: list[str] = []
     for raw_item in value_list:
         if isinstance(raw_item, str):
-            items.append(raw_item)
-    return items
-
-
-def _coerce_int_list(value: object | None) -> list[int]:
-    value_list = _coerce_list(value)
-    if value_list is None:
-        return []
-    items: list[int] = []
-    for raw_item in value_list:
-        if isinstance(raw_item, int):
             items.append(raw_item)
     return items
 

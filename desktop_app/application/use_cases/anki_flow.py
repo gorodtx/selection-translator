@@ -137,11 +137,13 @@ class AnkiFlow:
         values = _values_from_result(result, examples_override=examples_override)
         expected_fields = _required_field_names(config.fields)
 
-        def _fallback_preview() -> AnkiUpsertPreviewResult:
+        def _fallback_preview(deck_id: int | None = None) -> AnkiUpsertPreviewResult:
             return AnkiUpsertPreviewResult(
                 preview=AnkiUpsertPreview(
                     values=values,
                     matches=(),
+                    config=config,
+                    deck_id=deck_id,
                     available_fields=expected_fields,
                 ),
                 error=None,
@@ -153,8 +155,7 @@ class AnkiFlow:
             completion.set_result(payload)
 
         def _start_find() -> None:
-            query = _build_deck_model_query(config.deck, config.model)
-            find_future = self.service.find_notes(query)
+            find_future = self.service.find_deck_notes(config.deck, config.model)
 
             def _on_find(done: Future[AnkiIdListResult]) -> None:
                 if completion.cancelled() or completion.done():
@@ -169,20 +170,11 @@ class AnkiFlow:
                     _finish(_fallback_preview())
                     return
                 if find_result.error is not None:
-                    _finish(_fallback_preview())
+                    _finish(_fallback_preview(find_result.deck_id))
                     return
                 note_ids = find_result.items
                 if not note_ids:
-                    _finish(
-                        AnkiUpsertPreviewResult(
-                            preview=AnkiUpsertPreview(
-                                values=values,
-                                matches=(),
-                                available_fields=expected_fields,
-                            ),
-                            error=None,
-                        )
-                    )
+                    _finish(_fallback_preview(find_result.deck_id))
                     return
                 details_future = self.service.note_details(note_ids)
 
@@ -196,10 +188,10 @@ class AnkiFlow:
                         details_result = done_details.result()
                     except Exception as exc:
                         del exc
-                        _finish(_fallback_preview())
+                        _finish(_fallback_preview(find_result.deck_id))
                         return
                     if details_result.error is not None:
-                        _finish(_fallback_preview())
+                        _finish(_fallback_preview(find_result.deck_id))
                         return
                     # What the upsert sheet should offer: the fields this app
                     # is configured to write, plus whatever the matched note
@@ -216,6 +208,8 @@ class AnkiFlow:
                     normalized_word = _normalize_token(original_text)
                     matches: list[AnkiUpsertMatch] = []
                     for details in details_result.items:
+                        if details.model.casefold() != config.model.casefold():
+                            continue
                         stored_word = details.fields.get(config.fields.word, "")
                         if (
                             _normalize_token(_strip_html(stored_word))
@@ -238,16 +232,30 @@ class AnkiFlow:
                                 image=details.fields.get(config.fields.image, ""),
                             )
                         )
-                    _finish(
-                        AnkiUpsertPreviewResult(
-                            preview=AnkiUpsertPreview(
-                                values=values,
-                                matches=tuple(matches),
-                                available_fields=available_fields,
-                            ),
-                            error=None,
-                        )
+                    preview = AnkiUpsertPreview(
+                        values=values,
+                        matches=tuple(matches),
+                        config=config,
+                        deck_id=find_result.deck_id,
+                        available_fields=available_fields,
                     )
+
+                    def _on_verified(error: AnkiResult | None) -> None:
+                        _finish(
+                            AnkiUpsertPreviewResult(
+                                preview if error is None else None, error
+                            )
+                        )
+
+                    if matches:
+                        self._verify_deck_notes(
+                            preview,
+                            tuple(match.note_id for match in matches),
+                            completion,
+                            _on_verified,
+                        )
+                    else:
+                        _on_verified(None)
 
                 details_future.add_done_callback(_on_details)
 
@@ -255,6 +263,46 @@ class AnkiFlow:
 
         _start_find()
         return completion
+
+    def _verify_deck_notes[T](
+        self,
+        preview: AnkiUpsertPreview,
+        note_ids: tuple[int, ...],
+        completion: Future[T],
+        on_verified: Callable[[AnkiResult | None], None],
+    ) -> None:
+        if preview.deck_id is None:
+            on_verified(
+                _result_for_error(
+                    "Couldn’t verify the selected Anki deck. Reopen Add to Anki."
+                )
+            )
+            return
+        future = self.service.find_deck_notes(
+            preview.config.deck,
+            preview.config.model,
+            note_ids=note_ids,
+            expected_deck_id=preview.deck_id,
+        )
+
+        def _on_result(done: Future[AnkiIdListResult]) -> None:
+            if completion.done():
+                return
+            if done.cancelled():
+                completion.cancel()
+                return
+            try:
+                verified = done.result()
+            except Exception as exc:
+                on_verified(
+                    _result_for_error(
+                        str(exc) or "Couldn’t verify Anki deck membership."
+                    )
+                )
+                return
+            on_verified(_result_for_error(verified.error) if verified.error else None)
+
+        future.add_done_callback(_on_result)
 
     def apply_upsert(
         self,
@@ -264,6 +312,34 @@ class AnkiFlow:
         decision: AnkiUpsertDecision,
     ) -> Future[AnkiResult]:
         completion: Future[AnkiResult] = Future()
+        if config != preview.config:
+            completion.set_result(
+                _result_for_error(
+                    "Anki deck or note settings changed. Reopen Add to Anki."
+                )
+            )
+            return completion
+        deck_id = preview.deck_id
+        if deck_id is None:
+            completion.set_result(
+                _result_for_error(
+                    "Couldn’t verify the selected Anki deck. Reopen Add to Anki."
+                )
+            )
+            return completion
+        match_map = {match.note_id: match for match in preview.matches}
+        target_note_ids = tuple(dict.fromkeys(decision.target_note_ids))
+        if not decision.create_new and (
+            not target_note_ids
+            or not all(note_id in match_map for note_id in target_note_ids)
+        ):
+            completion.set_result(
+                _result_for_error(
+                    "Select an existing note from the current Anki deck preview."
+                )
+            )
+            return completion
+
         selected_values = _selected_values(decision)
         selected_values = _fill_merge_defaults(
             selected=selected_values,
@@ -273,7 +349,6 @@ class AnkiFlow:
         effective_field_map = config.fields
         should_store_image = bool(decision.image_path) and (
             decision.create_new
-            or not decision.target_note_ids
             or decision.image_action is AnkiImageAction.REPLACE_WITH_SELECTED
         )
         prepared_image, image_error = _prepare_image_for_upsert(
@@ -285,7 +360,7 @@ class AnkiFlow:
             return completion
 
         def _apply_with_image(image_html: str | None) -> None:
-            if decision.create_new or not decision.target_note_ids:
+            if decision.create_new:
                 create_values = _fallback_values(preview.values, selected_values)
                 fields = self._build_fields_from_values(
                     config,
@@ -294,7 +369,9 @@ class AnkiFlow:
                     field_map=effective_field_map,
                     image_html=image_html,
                 )
-                add_future = self.service.add_note(config.deck, config.model, fields)
+                add_future = self.service.add_note(
+                    config.deck, config.model, fields, expected_deck_id=deck_id
+                )
 
                 def _on_add(done: Future[AnkiAddResult]) -> None:
                     if completion.cancelled() or completion.done():
@@ -318,17 +395,12 @@ class AnkiFlow:
                 add_future.add_done_callback(_on_add)
                 return
 
-            match_map = {match.note_id: match for match in preview.matches}
-            target_note_ids = tuple(dict.fromkeys(decision.target_note_ids))
             updates: list[tuple[int, dict[str, str]]] = []
             for note_id in target_note_ids:
-                match = match_map.get(note_id)
-                if match is None:
-                    continue
                 update_fields = self._build_update_fields(
                     config=config,
                     original_text=original_text,
-                    match=match,
+                    match=match_map[note_id],
                     decision=decision,
                     selected=selected_values,
                     field_map=effective_field_map,
@@ -373,36 +445,56 @@ class AnkiFlow:
                 update_future = self.service.update_note_fields(note_id, fields)
                 update_future.add_done_callback(_on_update)
 
-        if prepared_image is None:
-            _apply_with_image(None)
-            return completion
+        def _start_apply(error: AnkiResult | None) -> None:
+            if error is not None:
+                completion.set_result(error)
+            elif prepared_image is None:
+                _apply_with_image(None)
+            else:
+                _store_image(prepared_image)
 
-        media_future = self.service.store_media_path(
-            prepared_image.local_path,
-            prepared_image.media_filename,
-        )
+        def _store_image(image: PreparedImage) -> None:
+            def _on_media_stored(done: Future[AnkiUpdateResult]) -> None:
+                if completion.done():
+                    return
+                if done.cancelled():
+                    completion.cancel()
+                    return
+                try:
+                    result = done.result()
+                except Exception as exc:
+                    completion.set_result(
+                        _result_for_error(str(exc) or "Failed to store image.")
+                    )
+                    return
+                if not result.success:
+                    completion.set_result(
+                        _result_for_error(result.error or "Failed to store image.")
+                    )
+                    return
 
-        def _on_media_stored(done: Future[AnkiUpdateResult]) -> None:
-            if completion.cancelled() or completion.done():
-                return
-            if done.cancelled():
-                completion.cancel()
-                return
-            try:
-                result = done.result()
-            except Exception as exc:
-                completion.set_result(
-                    _result_for_error(str(exc) or "Failed to store image.")
-                )
-                return
-            if not result.success:
-                completion.set_result(
-                    _result_for_error(result.error or "Failed to store image.")
-                )
-                return
-            _apply_with_image(prepared_image.html_tag)
+                def _after_upload(error: AnkiResult | None) -> None:
+                    if error is None:
+                        _apply_with_image(image.html_tag)
+                    else:
+                        completion.set_result(error)
 
-        media_future.add_done_callback(_on_media_stored)
+                if decision.create_new:
+                    _after_upload(None)
+                else:
+                    self._verify_deck_notes(
+                        preview, target_note_ids, completion, _after_upload
+                    )
+
+            media_future = self.service.store_media_path(
+                image.local_path, image.media_filename
+            )
+            media_future.add_done_callback(_on_media_stored)
+
+        if decision.create_new:
+            _start_apply(None)
+        else:
+            self._verify_deck_notes(preview, target_note_ids, completion, _start_apply)
         return completion
 
     def create_model(
@@ -760,16 +852,6 @@ def _is_delete_model_non_fatal(message: str) -> bool:
         or "model was not found" in lowered
         or "no such model" in lowered
     )
-
-
-def _build_deck_model_query(deck: str, model: str) -> str:
-    escaped_deck = _query_escape(deck)
-    escaped_model = _query_escape(model)
-    return f'deck:"{escaped_deck}" note:"{escaped_model}"'
-
-
-def _query_escape(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
 def _result_for_error(message: str) -> AnkiResult:
