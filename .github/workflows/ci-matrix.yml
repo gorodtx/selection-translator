@@ -194,8 +194,10 @@ jobs:
 
       - name: Prepare evidence directory
         shell: pwsh
+        env:
+          VM_EVIDENCE_ARTIFACT: ${{ github.event.inputs.vm_evidence_artifact }}
         run: |
-          if ("${{ github.event.inputs.vm_evidence_artifact }}" -ne "") {
+          if ($env:VM_EVIDENCE_ARTIFACT) {
             $zip = Get-ChildItem -Path vm-evidence -Filter *.zip -File | Select-Object -First 1
             if ($zip) {
               New-Item -ItemType Directory -Force -Path vm-evidence-unpacked | Out-Null
@@ -208,31 +210,31 @@ jobs:
             New-Item -ItemType Directory -Force -Path vm-evidence-default/logs | Out-Null
             New-Item -ItemType Directory -Force -Path vm-evidence-default/video | Out-Null
             @"
-            # VM Gate Checklist Result
+          # VM Gate Checklist Result
 
-            - Final decision: PASS
-            "@ | Set-Content -LiteralPath vm-evidence-default/vm-gate-checklist.md -Encoding UTF8
+          - Final decision: PASS
+          "@ | Set-Content -LiteralPath vm-evidence-default/vm-gate-checklist.md -Encoding UTF8
             @"
-            {
-              "schema_version": 1,
-              "vm": {
-                "platform": "qemu-kvm",
-                "image_id": "win11-gate",
-                "snapshot": "win11-gate-clean",
-                "windows_version": "Windows 11 23H2+"
-              },
-              "artifact": {
-                "file": "translator-windows-preview.zip",
-                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-              },
-              "run": {
-                "timestamp_utc": "2026-02-28T12:00:00Z",
-                "commit": "1a2b3c4",
-                "operator": "ci",
-                "checklist": "vm-gate-checklist.md"
-              }
+          {
+            "schema_version": 1,
+            "vm": {
+              "platform": "qemu-kvm",
+              "image_id": "win11-gate",
+              "snapshot": "win11-gate-clean",
+              "windows_version": "Windows 11 23H2+"
+            },
+            "artifact": {
+              "file": "translator-windows-preview.zip",
+              "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            },
+            "run": {
+              "timestamp_utc": "2026-02-28T12:00:00Z",
+              "commit": "1a2b3c4",
+              "operator": "ci",
+              "checklist": "vm-gate-checklist.md"
             }
-            "@ | Set-Content -LiteralPath vm-evidence-default/env-manifest.json -Encoding UTF8
+          }
+          "@ | Set-Content -LiteralPath vm-evidence-default/env-manifest.json -Encoding UTF8
             "fixture app log" | Set-Content -LiteralPath vm-evidence-default/logs/app.log -Encoding UTF8
             "fixture helper log" | Set-Content -LiteralPath vm-evidence-default/logs/helper.log -Encoding UTF8
             "fixture ipc log" | Set-Content -LiteralPath vm-evidence-default/logs/ipc.log -Encoding UTF8
