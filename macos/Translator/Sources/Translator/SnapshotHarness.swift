@@ -198,6 +198,7 @@ final class SnapshotRunner {
         }
         check("background-source", TranslationWindowLevel.capture(on: screen.frame, at: delegate.snapshotPointer,
                                                                  activePID: nil).rawValue == expected)
+        await probeAcquisitionSourceChange(frame: fixture.frame, text: fixture.text, at: delegate.snapshotPointer)
         delegate.snapshotHotKeyPress { "bank" }
         let ordinary = delegate.snapshotPopup
         guard let full = ordinary.window else { check("selection", false); return }
@@ -286,6 +287,36 @@ final class SnapshotRunner {
         check("draft", draft.isKeyWindow && draft.level == origin.level
             && above(draft, origin.windowNumber) && above(draft, latest.windowNumber))
         draft.close()
+    }
+
+    private func probeAcquisitionSourceChange(frame: ScreenCaptureFrame, text: ScreenCaptureText, at point: CGPoint) async {
+        var pending: CheckedContinuation<ScreenCaptureFrame, Never>?
+        var recognized = false
+        var failed = false
+        let session = ScreenCaptureSession(
+            translate: { _, _, _ in nil }, dismissTranslation: { _ in }, translationWindow: { _ in nil },
+            reportFailure: { _, _ in failed = true },
+            freeze: { _ in await withCheckedContinuation { pending = $0 } },
+            recognize: { _ in recognized = true; return text }
+        )
+        let before = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0)
+        let active = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        session.start(at: point)
+        await waitUntil(timeout: 2) { pending != nil }
+        guard let acquisition = pending else { NSLog("PROBE viewer-acquisition-change FAIL acquisition did not start"); return }
+        let rect = CGRect(x: point.x - 16, y: point.y - 16, width: 32, height: 32)
+        let other = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        other.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
+        other.isReleasedWhenClosed = false
+        other.orderFrontRegardless()
+        defer { session.stop(); other.close() }
+        await waitUntil(timeout: 1) { NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) == other.windowNumber }
+        let switchedWindow = NSWindow.windowNumber(at: point, belowWindowWithWindowNumber: 0) != before
+        acquisition.resume(returning: frame)
+        await waitUntil(timeout: 1) { !session.isActive || recognized }
+        let discarded = switchedWindow && NSWorkspace.shared.frontmostApplication?.processIdentifier == active
+            && !session.isActive && session.window == nil && !recognized && !failed
+        NSLog("PROBE viewer-acquisition-change %@", discarded ? "PASS" : "FAIL")
     }
 
     private func screenCaptureScene(appearance: String) async {
