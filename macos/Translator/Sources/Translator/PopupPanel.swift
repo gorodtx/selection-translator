@@ -179,6 +179,7 @@ final class PopupPanelController: NSObject {
         at pointer: CGPoint,
         announcement: AppModel.BannerMessage? = nil,
         compact: Bool = false,
+        lookupLevel: NSWindow.Level = .floating,
         openAnki: @escaping () -> Void,
         openHistory: @escaping () -> Void = {},
         onDismiss: @escaping () -> Void
@@ -191,7 +192,7 @@ final class PopupPanelController: NSObject {
         discardPanelIfAppearanceChanged()
         let reusesPanel = self.panel != nil
         let panel = ensurePanel()
-        panel.level = takesKey ? .floating : .popUpMenu
+        panel.level = takesKey ? lookupLevel : .popUpMenu
         if !takesKey, panel.isKeyWindow { panel.orderOut(nil) }
         showingAnnouncement = !takesKey
         chrome.announcing = !takesKey
@@ -263,6 +264,7 @@ final class PopupPanelController: NSObject {
         removeMonitors()
         lastHideReason = reason
         panel.orderOut(nil)
+        panel.level = .floating
         resetCompactReveal()
         if reason.endsSession {
             sessionsEnded += 1

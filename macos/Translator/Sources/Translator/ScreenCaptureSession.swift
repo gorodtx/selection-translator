@@ -4,9 +4,10 @@ import TranslatorCore
 /// Keeps the frame and the windows opened from it scoped to a single capture.
 @MainActor
 final class ScreenCaptureSession {
-    private let translate: (String, CGPoint) -> Int?
+    private let translate: (String, CGPoint, NSWindow.Level) -> Int?
     private let dismissTranslation: (Int) -> Void
     private let translationWindow: (Int) -> NSWindow?
+    private let cancelPendingRecall: () -> Void
     private let reportFailure: (Error, CGPoint) -> Void
     private let freeze: @MainActor (CGPoint) async throws -> ScreenCaptureFrame
     private let recognize: @MainActor (ScreenCaptureFrame) async throws -> ScreenCaptureText
@@ -22,9 +23,10 @@ final class ScreenCaptureSession {
     var window: NSWindow? { overlay?.window }
 
     init(
-        translate: @escaping (String, CGPoint) -> Int?,
+        translate: @escaping (String, CGPoint, NSWindow.Level) -> Int?,
         dismissTranslation: @escaping (Int) -> Void,
         translationWindow: @escaping (Int) -> NSWindow?,
+        cancelPendingRecall: @escaping () -> Void = {},
         reportFailure: @escaping (Error, CGPoint) -> Void,
         freeze: @escaping @MainActor (CGPoint) async throws -> ScreenCaptureFrame = {
             try await ScreenCaptureService.freeze(at: $0)
@@ -33,6 +35,7 @@ final class ScreenCaptureSession {
             try await ScreenCaptureService.recognize($0)
         }
     ) {
+        self.cancelPendingRecall = cancelPendingRecall
         self.translate = translate
         self.dismissTranslation = dismissTranslation
         self.translationWindow = translationWindow
@@ -42,14 +45,12 @@ final class ScreenCaptureSession {
     }
 
     func start(at point: CGPoint) {
-        guard !isActive else { return }
-        let id = UUID()
-        captureID = id
+        guard let id = begin() else { return }
         task = Task { [weak self, freeze, recognize] in
             do {
                 let frame = try await freeze(point)
                 guard let self, self.captureID == id, !Task.isCancelled else { return }
-                self.show(frame)
+                self.show(frame, at: point)
                 do {
                     let text = try await recognize(frame)
                     guard self.captureID == id, !Task.isCancelled else { return }
@@ -69,17 +70,26 @@ final class ScreenCaptureSession {
 
     /// Lets the native harness exercise the real overlay with a disposable frame.
     func showFixture(_ frame: ScreenCaptureFrame, text: ScreenCaptureText) {
-        guard !isActive else { return }
-        captureID = UUID()
-        show(frame)
+        guard begin() != nil else { return }
+        show(frame, at: CGPoint(x: frame.displayFrame.midX, y: frame.displayFrame.midY))
         display(text)
     }
 
-    private func show(_ frame: ScreenCaptureFrame) {
+    private func begin() -> UUID? {
+        guard !isActive else { return nil }
+        cancelPendingRecall()
+        let id = UUID()
+        captureID = id
+        return id
+    }
+
+    private func show(_ frame: ScreenCaptureFrame, at point: CGPoint) {
         displayID = frame.displayID
         backingScale = frame.backingScale
+        let level = TranslationWindowLevel.capture(on: frame.displayFrame, at: point,
+                                                  activePID: NSWorkspace.shared.frontmostApplication?.processIdentifier)
         let overlay = ScreenCaptureOverlay(
-            frame: frame,
+            frame: frame, level: level,
             onTranslate: { [weak self] in self?.translateSelection($0, at: $1) },
             onEscape: { [weak self] in self?.escape() }
         )
@@ -96,6 +106,11 @@ final class ScreenCaptureSession {
         overlay.show()
     }
 
+    func includeTranslation(_ id: Int, from source: SelectionCapture.Source) {
+        guard case let .local(window) = source, owns(window) else { return }
+        translationIDs.append(id)
+    }
+
     private func owns(_ window: NSWindow) -> Bool {
         overlay?.window === window || translationIDs.contains { translationWindow($0) === window }
     }
@@ -106,7 +121,7 @@ final class ScreenCaptureSession {
     }
 
     private func translateSelection(_ text: String, at point: CGPoint) {
-        guard overlay != nil, let id = translate(text, point) else { return }
+        guard let overlay, let id = translate(text, point, overlay.window.level) else { return }
         translationIDs.append(id)
     }
 
@@ -132,6 +147,8 @@ final class ScreenCaptureSession {
     }
 
     func stop() {
+        guard isActive else { return }
+        cancelPendingRecall()
         captureID = nil
         displayID = nil
         backingScale = nil

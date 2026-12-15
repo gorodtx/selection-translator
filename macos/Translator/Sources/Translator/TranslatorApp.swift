@@ -161,9 +161,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var screenCaptureContextRevision = 0
     private var screenCaptureWorkspaceObservers: [NSObjectProtocol] = []
     private lazy var screenCapture = ScreenCaptureSession(
-        translate: { [weak self] text, point in self?.present(text: text, at: point) },
+        translate: { [weak self] text, point, level in self?.present(text: text, at: point, level: level) },
         dismissTranslation: { [weak self] id in self?.translationPanels[id]?.dismiss() },
         translationWindow: { [weak self] id in self?.translationPanels[id]?.window },
+        cancelPendingRecall: { [weak self] in self?.cancelCompactReopen() },
         reportFailure: { [weak self] error, point in self?.reportScreenCaptureFailure(error, at: point) }
     )
     private var announceDismissal: Task<Void, Never>?
@@ -385,7 +386,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task {
             do {
                 let text = try await SelectionCapture.currentSelection(from: source)
-                translateSelection(text: text, at: pointer)
+                translateSelection(text: text, from: source, at: pointer)
             } catch is CancellationError {
                 // Source focus moved before the Accessibility query completed.
             } catch {
@@ -398,10 +399,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the key without reading (or copying from) the user's real selection.
     ///
     /// Capture before a new panel takes focus from the source window.
-    private func translateSelection(text: String?, refreshTrust: Bool = true, at pointer: CGPoint? = nil) {
+    private func translateSelection(
+        text: String?, from source: SelectionCapture.Source, refreshTrust: Bool = true, at pointer: CGPoint
+    ) {
         if refreshTrust { model.refreshAccessibilityTrust() }
         if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            present(text: text, at: pointer)
+            presentSelection(text, from: source, at: pointer)
             return
         }
         let visible = translationOrder.reversed().compactMap { id in
@@ -413,7 +416,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         if let lastSuccessfulTranslation {
-            reopenCompact(entryID: lastSuccessfulTranslation.entryID, at: pointer ?? NSEvent.mouseLocation)
+            reopenCompact(entryID: lastSuccessfulTranslation.entryID, at: pointer, from: source)
         } else if model.accessibilityTrusted || NSApp.keyWindow?.isKeyWindow == true {
             announce("No text selected.", level: .info, at: pointer)
         } else {
@@ -422,8 +425,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func reopenCompact(entryID: Int, at pointer: CGPoint) {
+    private func reopenCompact(entryID: Int, at pointer: CGPoint, from source: SelectionCapture.Source) {
         guard pendingCompactLookup == nil else { return }
+        let level = TranslationWindowLevel.lookup(from: source, at: pointer)
         let lookup = TranslationModel(app: model)
         pendingCompactLookup = lookup
         Task { [weak self] in
@@ -433,7 +437,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let waitToPresent = self.snapshotAwaitCompactPresentation { await waitToPresent() }
                 guard self.pendingCompactLookup === lookup else { return }
                 self.pendingCompactLookup = nil
-                self.showPopup(lookup, at: pointer, compact: true)
+                let id = self.showPopup(lookup, at: pointer, compact: true, level: level)
+                self.screenCapture.includeTranslation(id, from: source)
                 self.model.speak(PopupSpeech.summary(for: lookup.state, error: nil, result: lookup.popupResult))
             } catch {
                 guard self.pendingCompactLookup === lookup else { return }
@@ -514,22 +519,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             error?.pointee = "No text to translate." as NSString
             return
         }
-        present(text: text)
+        presentSelection(text, from: SelectionCapture.source, at: NSEvent.mouseLocation)
+    }
+
+    private func presentSelection(_ text: String, from source: SelectionCapture.Source, at point: CGPoint) {
+        let level = TranslationWindowLevel.lookup(from: source, at: point)
+        if let id = present(text: text, at: point, level: level) {
+            screenCapture.includeTranslation(id, from: source)
+        }
     }
 
     @discardableResult
-    private func present(text: String, at pointer: CGPoint? = nil) -> Int? {
+    private func present(text: String, at pointer: CGPoint? = nil, level: NSWindow.Level = .floating) -> Int? {
         let query = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return nil }
         let lookup = TranslationModel(app: model, text: text)
         lookup.prepareConnection()
-        let id = showPopup(lookup, at: pointer ?? NSEvent.mouseLocation)
+        let id = showPopup(lookup, at: pointer ?? NSEvent.mouseLocation, level: level)
         Task { await lookup.translate(text) }
         return id
     }
 
     @discardableResult
-    private func showPopup(_ lookup: TranslationModel, at pointer: CGPoint, compact: Bool = false) -> Int {
+    private func showPopup(
+        _ lookup: TranslationModel, at pointer: CGPoint, compact: Bool = false, level: NSWindow.Level = .floating
+    ) -> Int {
         cancelCompactReopen()
         announceDismissal?.cancel()
         announcementPanel.hide(reason: .announcementEnded)
@@ -549,7 +563,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         translationOrder.append(id)
         panel.show(
             width: width, at: position,
-            compact: compact,
+            compact: compact, lookupLevel: level,
             openAnki: { [weak self] in self?.showAnkiSheet(for: id) },
             openHistory: { [weak self] in self?.showHistory() },
             onDismiss: { [weak self] in self?.closePopup(id) }
@@ -740,6 +754,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             title: "Add to Anki",
             size: AnkiUpsertSheet.initialSize,
             chrome: .dialog,
+            originLevel: translationPanels[id]?.window?.level,
             onReopen: .rebuildContent,
             onClose: {
                 lookup.ankiNoteSource = nil
@@ -814,6 +829,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         title: String,
         size: CGSize,
         chrome: WindowChrome = .document(),
+        originLevel: NSWindow.Level? = nil,
         onReopen: ReopenBehaviour = .rebuildContent,
         onClose: (() -> Void)? = nil,
         view: some View
@@ -832,6 +848,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if chrome.searchInToolbar { controller.sceneBridgingOptions = [.toolbars] }
 
         let window = chrome.makeWindow(CGRect(origin: .zero, size: size), chrome.styleMask)
+        if let originLevel { window.level = max(window.level, originLevel) }
         window.contentViewController = controller
         window.title = title
         window.isReleasedWhenClosed = false
@@ -912,7 +929,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let id = translationOrder.last, let panel = translationPanels[id] else { return }
         panel.show(
             width: PopupLayout.width(forQuery: panel.model.state.originalText), at: snapshotPointer,
-            compact: panel.isCompact,
+            compact: panel.isCompact, lookupLevel: panel.window?.level ?? .floating,
             openAnki: { [weak self] in self?.showAnkiSheet(for: id) },
             openHistory: { [weak self] in self?.showHistory() },
             onDismiss: { [weak self] in self?.closePopup(id) }
@@ -925,7 +942,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Press the hot key with `capture` standing in for the selection: the probes must
     /// neither read the user's selection nor post ⌘C into the user's apps.
     func snapshotHotKeyPress(capture: () -> String?) {
-        translateSelection(text: capture(), refreshTrust: false, at: snapshotPointer)
+        translateSelection(text: capture(), from: SelectionCapture.source, refreshTrust: false, at: snapshotPointer)
     }
     func snapshotStartScreenCapture(_ frame: ScreenCaptureFrame, text: ScreenCaptureText) {
         screenCapture.showFixture(frame, text: text)

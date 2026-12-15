@@ -152,6 +152,10 @@ popover. The Services entry is the closest equivalent that actually works.
 - Reduce Motion shortens every animation to a cross-fade rather than removing feedback.
 - The popup is a `.nonactivatingPanel`, so the user's app stays frontmost and their
   selection stays selected while they read the translation.
+- Над полноэкранным просмотрщиком фотографий кадр захвата и его переводы открываются
+  поверх изображения на выбранном мониторе. Для проверки порядка окон между процессами
+  на разблокированном Mac запустите `macos/Translator/scripts/viewer-layering-probe.sh НОВАЯ_ПАПКА_ЛОГОВ`
+  из корня репозитория. Тест использует однотонное окно отдельного приложения и тестовый бэкенд.
 - The panel grows downward from a fixed top-left corner as partial becomes final, so the
   text the user is already reading does not move under them.
 

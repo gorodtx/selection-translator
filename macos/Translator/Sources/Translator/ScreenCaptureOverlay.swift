@@ -10,11 +10,12 @@ final class ScreenCaptureOverlay {
     var window: NSWindow { panel }
 
     init(
-        frame: ScreenCaptureFrame,
+        frame: ScreenCaptureFrame, level: NSWindow.Level = .floating,
         onTranslate: @escaping (String, CGPoint) -> Void,
         onEscape: @escaping () -> Void
     ) {
         panel = ScreenCapturePanel(displayFrame: frame.displayFrame)
+        panel.level = level
         content = ScreenCaptureView(
             image: frame.image,
             size: frame.displayFrame.size,
@@ -87,9 +88,6 @@ private final class ScreenCapturePanel: NSPanel {
             backing: .buffered,
             defer: false
         )
-        // Entry covers existing translations. New panels are ordered above this
-        // one at the same level, so restoring key focus must leave the order alone.
-        level = .floating
         becomesKeyOnlyIfNeeded = false
         collectionBehavior = [.auxiliary, .stationary, .moveToActiveSpace, .fullScreenAuxiliary, .ignoresCycle]
         hidesOnDeactivate = false

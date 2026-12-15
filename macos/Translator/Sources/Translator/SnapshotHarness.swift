@@ -127,6 +127,7 @@ final class SnapshotRunner {
                 }
                 if scenes.contains("popup") { await popupScenes(appearance: name) }
                 if scenes.contains("compact") { await compactScene(appearance: name) }
+                if scenes.contains("viewer-layering") { await viewerLayeringProbe() }
                 if scenes.contains("screen-capture") { await screenCaptureScene(appearance: name) }
                 if scenes.contains("settings") { await settingsScene(appearance: name) }
                 if scenes.contains("window") { await settingsReopenScene(appearance: name) }
@@ -143,6 +144,149 @@ final class SnapshotRunner {
     }
 
     // MARK: - Scenes
+
+    /// Runs against the separate viewer-layering-fixture process; reads only the
+    /// synthetic window's public ID, PID and level. No screen grab or real selection.
+    private func viewerLayeringProbe() async {
+        guard AppDefaults.isIsolated, let delegate, let screen = NSScreen.main,
+              let fixture = Self.screenCaptureFixture(for: screen),
+              let number = environment["TRANSLATOR_DEBUG_VIEWER_WINDOW"].flatMap(UInt32.init),
+              let row = (CGWindowListCopyWindowInfo(.optionIncludingWindow, number) as? [[String: Any]])?.first,
+              let pid = row[kCGWindowOwnerPID as String] as? Int32,
+              let source = NSRunningApplication(processIdentifier: pid), let sourceURL = source.bundleURL,
+              source.bundleIdentifier?.hasPrefix("test.translator.viewer.") == true,
+              let rawLevel = row[kCGWindowLayer as String] as? Int else {
+            NSLog("PROBE viewer-layering FAIL missing external fixture or isolated defaults")
+            return
+        }
+        let expected = max(NSWindow.Level.floating.rawValue, rawLevel + 1)
+        func above(_ window: NSWindow?, _ lower: Int) -> Bool {
+            guard let window, window.isVisible,
+                  let order = NSWindow.windowNumbers(options: .allApplications),
+                  let front = order.firstIndex(of: NSNumber(value: window.windowNumber)),
+                  let back = order.firstIndex(of: NSNumber(value: lower)) else { return false }
+            return front < back
+        }
+        func check(_ name: String, _ pass: Bool) {
+            NSLog("PROBE viewer-%@ %@ sourceLevel=%d", name, pass ? "PASS" : "FAIL", rawLevel)
+        }
+        func escape(_ window: NSWindow) {
+            NSApp.postEvent(Self.key(53, "\u{1B}", in: window), atStart: false)
+        }
+        defer {
+            delegate.snapshotEndScreenCapture()
+            delegate.snapshotHidePopup()
+        }
+        // The helper and the fixture launch independently. Give the fixture the
+        // foreground through Launch Services before invoking the nonactivating popup.
+        if NSWorkspace.shared.frontmostApplication?.processIdentifier != pid {
+            _ = try? await NSWorkspace.shared.openApplication(at: sourceURL, configuration: .init())
+        }
+        await waitUntil(timeout: 3) { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
+        guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            check("source-frontmost", false)
+            return
+        }
+        let secondDisplay = CGRect(x: -1280, y: 1080, width: 1280, height: 960)
+        check("display-above-left", TranslationWindowLevel.quartzRect(secondDisplay, primaryTop: 1080)
+            == CGRect(x: -1280, y: -960, width: 1280, height: 960))
+        let outside = CGPoint(x: screen.frame.minX - 20, y: screen.frame.minY - 20)
+        check("display-scope", TranslationWindowLevel.lookup(from: .external(pid), at: outside) == .floating)
+        if rawLevel > NSWindow.Level.popUpMenu.rawValue {
+            check("upper-bound", TranslationWindowLevel.lookup(from: .external(pid), at: delegate.snapshotPointer) == .floating)
+            return
+        }
+        check("background-source", TranslationWindowLevel.capture(on: screen.frame, at: delegate.snapshotPointer,
+                                                                 activePID: nil).rawValue == expected)
+        delegate.snapshotHotKeyPress { "bank" }
+        let ordinary = delegate.snapshotPopup
+        guard let full = ordinary.window else { check("selection", false); return }
+        check("selection", full.level.rawValue == expected && above(full, Int(number)) && full.isKeyWindow)
+        await waitUntil(timeout: 4) { !ordinary.model.state.loading && ordinary.model.state.entryId != nil }
+        ordinary.dismiss()
+        check("selection-close", !full.isVisible && full.level == .floating)
+        delegate.snapshotHotKeyPress { nil }
+        await waitUntil(timeout: 4) { delegate.snapshotPopup.isCompact }
+        guard let compact = delegate.snapshotPopupWindow, delegate.snapshotPopup.isCompact else {
+            check("compact", false)
+            return
+        }
+        check("compact", compact.level.rawValue == expected && above(compact, Int(number)))
+        delegate.snapshotStartScreenCapture(fixture.frame, text: fixture.text)
+        guard let cover = delegate.snapshotScreenCaptureWindow else { check("cover", false); return }
+        check("cover", cover.frame == screen.frame && cover.isKeyWindow && cover.level.rawValue == expected
+            && above(cover, Int(number)) && above(cover, compact.windowNumber))
+        let token = fixture.text.tokens[0].bounds
+        Self.postClick(at: CGPoint(x: cover.frame.width * token.midX, y: cover.frame.height * (1 - token.midY)),
+                       count: 1, in: cover)
+        await waitUntil(timeout: 2) { delegate.snapshotScreenCaptureTranslationCount == 1 }
+        guard let word = delegate.snapshotPopupWindow, word !== compact else { check("capture-word", false); return }
+        check("capture-word", word.isKeyWindow && above(word, cover.windowNumber))
+        delegate.snapshotHotKeyPress { "up" }
+        guard let nested = delegate.snapshotPopupWindow, nested !== word else { check("nested", false); return }
+        check("nested", nested.level == word.level && above(nested, word.windowNumber))
+        escape(nested)
+        await waitUntil(timeout: 2) { !nested.isVisible }
+        check("nested-escape", !nested.isVisible && word.isVisible && cover.isKeyWindow && above(word, cover.windowNumber))
+        escape(cover)
+        await waitUntil(timeout: 2) { !word.isVisible }
+        check("word-escape", !word.isVisible && cover.isKeyWindow && above(cover, Int(number)))
+        escape(cover)
+        await waitUntil(timeout: 2) { delegate.snapshotScreenCaptureWindow == nil }
+        check("cover-escape", !cover.isVisible && above(compact, Int(number))
+            && NSWorkspace.shared.frontmostApplication?.processIdentifier == pid)
+        delegate.snapshotPopup.dismiss()
+        delegate.snapshotStartScreenCapture(fixture.frame, text: fixture.text)
+        guard let nextCover = delegate.snapshotScreenCaptureWindow else { check("restart", false); return }
+        delegate.snapshotHotKeyPress { nil }
+        await waitUntil(timeout: 4) { delegate.snapshotPopup.isCompact }
+        guard let recalled = delegate.snapshotPopupWindow, delegate.snapshotPopup.isCompact else {
+            check("capture-compact", false)
+            return
+        }
+        check("capture-compact", above(recalled, nextCover.windowNumber) && delegate.snapshotScreenCaptureTranslationCount == 1)
+        delegate.snapshotHotKeyPress { nil }
+        check("capture-expand", !delegate.snapshotPopup.isCompact && above(recalled, nextCover.windowNumber))
+        escape(recalled)
+        await waitUntil(timeout: 2) { !recalled.isVisible }
+        check("capture-compact-escape", !recalled.isVisible && nextCover.isKeyWindow)
+        escape(nextCover)
+        await waitUntil(timeout: 2) { delegate.snapshotScreenCaptureWindow == nil }
+        check("restart-exit", !nextCover.isVisible && delegate.snapshotScreenCaptureTranslationCount == 0)
+        delegate.snapshotStartScreenCapture(fixture.frame, text: fixture.text)
+        let oldCover = delegate.snapshotScreenCaptureWindow
+        let gate = CompactPresentationGate()
+        delegate.snapshotAwaitCompactPresentation = { await gate.pause() }
+        defer {
+            delegate.snapshotAwaitCompactPresentation = nil
+            gate.release()
+        }
+        delegate.snapshotHotKeyPress { nil }
+        await waitUntil(timeout: 3) { gate.isWaiting }
+        guard gate.isWaiting, let pending = delegate.snapshotPendingCompactLookup, let oldCover else {
+            check("late-recall", false)
+            return
+        }
+        delegate.snapshotStartScreenCapture(fixture.frame, text: fixture.text)
+        check("duplicate-start", delegate.snapshotScreenCaptureWindow === oldCover && !pending.isClosed)
+        NSWorkspace.shared.notificationCenter.post(name: NSWorkspace.activeSpaceDidChangeNotification, object: NSWorkspace.shared)
+        delegate.snapshotStartScreenCapture(fixture.frame, text: fixture.text)
+        gate.release()
+        await Task.yield()
+        guard let latest = delegate.snapshotScreenCaptureWindow else { check("restart-cover", false); return }
+        check("late-recall", !oldCover.isVisible && pending.isClosed && latest !== oldCover && latest.isKeyWindow
+            && delegate.snapshotPendingCompactLookup == nil && delegate.snapshotVisibleTranslationCount == 0)
+        Self.postClick(at: CGPoint(x: latest.frame.width * token.midX, y: latest.frame.height * (1 - token.midY)),
+                       count: 1, in: latest)
+        await waitUntil(timeout: 3) { delegate.snapshotPopup.model.state.entryId != nil }
+        guard let origin = delegate.snapshotPopupWindow else { check("draft-origin", false); return }
+        delegate.snapshotOpenAnkiFromPopup()
+        guard let draft = delegate.snapshotWindow(id: "anki") else { check("draft", false); return }
+        await waitUntil(timeout: 2) { draft.isKeyWindow }
+        check("draft", draft.isKeyWindow && draft.level == origin.level
+            && above(draft, origin.windowNumber) && above(draft, latest.windowNumber))
+        draft.close()
+    }
 
     private func screenCaptureScene(appearance: String) async {
         guard let delegate, let screen = NSScreen.main,
@@ -477,7 +621,7 @@ final class SnapshotRunner {
             ScreenCaptureFrame(displayID: id, displayFrame: fixture.displayFrame, image: fixture.image)
         }
         let session = ScreenCaptureSession(
-            translate: { _, _ in nil }, dismissTranslation: { _ in }, translationWindow: { _ in nil },
+            translate: { _, _, _ in nil }, dismissTranslation: { _ in }, translationWindow: { _ in nil },
             reportFailure: { _, _ in failures += 1 },
             freeze: { point in
                 if point.x == 1 { return await withCheckedContinuation { oldAcquisition = $0 } }
