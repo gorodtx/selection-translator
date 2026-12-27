@@ -12,12 +12,13 @@
   <link rel="apple-touch-icon" href="assets/apple-touch-icon.png" sizes="180x180">
   <link rel="stylesheet" href="style.css">
   <script type="module" src="app.js"></script>
+  <!-- translator-demo -->
 </head>
 <body>
   <a class="skip" href="#main">К содержимому</a>
   <header class="wrap navigation">
     <a class="brand" href="./"><picture><source id="logo-dark" srcset="assets/logo-dark-small.svg" media="(prefers-color-scheme: dark)"><img id="logo" src="assets/icon.png" alt="" width="32" height="32"></picture><span>Translator</span></a>
-    <a class="documentation" href="https://github.com/gorodtx/selection_translator_anki/blob/main/docs/macos.md">Документация <span aria-hidden="true">↗</span></a>
+    <a class="documentation" href="https://github.com/gorodtx/selection-translator/blob/main/docs/macos.md">Документация <span aria-hidden="true">↗</span></a>
   </header>
   <main class="wrap" id="main" tabindex="-1" data-release="macos-v0.3.1-rc.4" data-channel="prerelease">
     <div class="hero">
@@ -26,11 +27,22 @@
       <p class="intro">Выделите английский текст. Получите русский перевод.</p>
       <div class="download">
         <a class="button" data-download="macos" href="https://github.com/gorodtx/selection-translator/releases/download/macos-v0.3.1-rc.4/Translator-0.3.1-macos-arm64.dmg" aria-describedby="mac-download-details">Скачать для Mac <span aria-hidden="true">↓</span></a>
+        <a class="button try" href="#interactive" hidden>Попробовать в браузере</a>
         <p class="platform" id="mac-download-details">
           <span>Apple Silicon · macOS 26+</span>
           <span>Предварительный выпуск 0.3.1-rc.4 (440) · 28,00 МБ</span>
         </p>
       </div>
+      <p class="web-note" hidden><a href="#remember">Как запомнить слово на примере <em lang="en">pillow</em></a><br>Редактор можно попробовать в браузере. В сборку 440 он не входит.</p>
+    </div>
+    <div id="root" data-surface="site">
+      <section class="lesson-fallback" aria-labelledby="lesson-title">
+        <h2 id="lesson-title">Как запомнить слово</h2>
+        <p>Произнесите <em lang="en">pillow</em> — «подушка». Представьте, как пила разрезает подушку на вашей кровати. Закройте перевод и попробуйте вспомнить, что означало слово.</p>
+        <p>В Anki вы отмечаете, легко ли дался ответ. Чем труднее вспомнить слово, тем раньше оно вернётся.</p>
+        <a href="https://www.youtube.com/watch?v=6BM72ALRUbA&amp;t=82s" rel="noreferrer">Упражнение из ролика ↗</a>
+        <a href="https://docs.ankiweb.net/manual/studying" rel="noreferrer">Как повторять в Anki ↗</a>
+      </section>
     </div>
     <figure class="demo" aria-label="Демонстрация Translator">
       <div class="video-frame">
@@ -41,7 +53,7 @@
         </a>
       </div>
       <figcaption>
-        <span id="demo-caption" hidden>Демонстрация приложения</span>
+        <span id="demo-caption" hidden>Запись работы приложения для Mac</span>
         <a data-download="macos" href="https://github.com/gorodtx/selection-translator/releases/download/macos-v0.3.1-rc.4/Translator-0.3.1-macos-arm64.dmg">Скачать DMG <span aria-hidden="true">↓</span></a>
       </figcaption>
     </figure>
@@ -58,9 +70,9 @@
         <a href="https://sqlite.org/fts5.html"><img src="assets/badges/sqlite.svg" alt="SQLite / FTS5" width="105" height="20" loading="lazy"></a>
         <a href="https://github.com/amikey/anki-connect"><img src="assets/badges/anki.svg" alt="AnkiConnect" width="97" height="20" loading="lazy"></a>
       </div>
-      <p>macOS и Linux · Python backend · SQLite · Anki. <a href="https://github.com/gorodtx/selection_translator_anki/blob/main/docs/development.md">Код и разработка</a>.</p>
+      <p>macOS и Linux · Python backend · SQLite · Anki. <a href="https://github.com/gorodtx/selection-translator/blob/main/docs/development.md">Код и разработка</a>.</p>
     </section>
   </main>
-  <footer class="wrap"><span>© 2026 Translator contributors · <a href="https://github.com/gorodtx/selection_translator_anki/blob/main/LICENSE">MIT</a></span><a href="https://github.com/gorodtx/selection_translator_anki/blob/main/docs/development.md">🐧 GNOME / Arch Linux</a><a href="https://github.com/gorodtx/selection_translator_anki/issues">💬 Обратная связь</a></footer>
+  <footer class="wrap"><span>© 2026 Translator contributors · <a href="https://github.com/gorodtx/selection-translator/blob/main/LICENSE">MIT</a></span><a href="https://github.com/gorodtx/selection-translator/blob/main/docs/development.md">🐧 GNOME / Arch Linux</a><a href="https://github.com/gorodtx/selection-translator/issues">💬 Обратная связь</a></footer>
 </body>
 </html>

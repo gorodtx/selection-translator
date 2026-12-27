@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from base64 import b64decode
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field, replace
@@ -9,6 +10,7 @@ from pathlib import Path
 import tempfile
 import time
 from typing import cast
+from uuid import UUID
 
 import pytest
 
@@ -39,6 +41,7 @@ from desktop_app.platform.macos.ipc.protocol import (
 )
 from desktop_app.platform.macos.ipc.server import IpcServer
 from desktop_app.platform.macos.session import BackendSession, SessionError
+from translate_logic.associations import ImagePage, Suggestions
 from translate_logic.models import (
     Example,
     FieldValue,
@@ -322,6 +325,8 @@ def test_session_reused_result_after_cancel_can_refresh_examples() -> None:
 
     assert translator.calls == ["time"]
     assert second.entry_id == first.entry_id
+    assert first.encounter_id and second.encounter_id
+    assert UUID(first.encounter_id) != UUID(second.encounter_id)
     assert changed == [True]
     assert not session.snapshot().state.refreshing_examples
 
@@ -460,6 +465,90 @@ def test_backend_api_dispatches_translate_and_rejects_unknown_method(
         with pytest.raises(ProtocolDecodeError) as bad_params:
             await api.handle(Request(id=5, method="translate", params={}))
         assert bad_params.value.code is ErrorCode.INVALID_PARAMS
+
+    asyncio.run(scenario())
+
+
+def test_associations_ipc_is_explicit_and_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    async def scenario() -> None:
+        session, _, _ = _build_session(_FakeTranslator(final=_result("берег")))
+        api = BackendApi(
+            session=session,
+            loop=asyncio.get_running_loop(),
+            socket_path=tmp_path / "s.sock",
+            request_shutdown=lambda: None,
+        )
+        calls: list[str] = []
+        image = b"fixture" * 100000
+
+        async def suggest(word: str, meaning: str, pos: str) -> Suggestions:
+            assert (word, meaning, pos) == ("bank", "river", "noun")
+            return {"synonyms": ["shore"], "related": [], "sounds": [], "actions": []}
+
+        async def images(query: str, kind: str, page: int) -> ImagePage:
+            calls.append(query)
+            assert (kind, page) == ("place", 2)
+            return {
+                "items": [
+                    {
+                        "id": "test",
+                        "title": "cafe",
+                        "source": "https://commons.wikimedia.org/",
+                        "license": "cc0",
+                        "author": "sample",
+                    }
+                ],
+                "more": True,
+            }
+
+        async def media(media_id: str, thumbnail: bool) -> tuple[bytes, str]:
+            if media_id != "test":
+                raise KeyError(media_id)
+            assert not thumbnail
+            return image, "image/png"
+
+        monkeypatch.setattr(api.associations, "suggest", suggest)
+        monkeypatch.setattr(api.associations, "images", images)
+        monkeypatch.setattr(api.associations, "media", media)
+        await api.handle(Request(1, "translate", {"text": "bank"}))
+        assert not calls
+        words = await api.handle(
+            Request(
+                2,
+                "associations.suggest",
+                {"word": "bank", "meaning": "river", "pos": "noun"},
+            )
+        )
+        assert words["synonyms"] == ["shore"]
+        page = await api.handle(
+            Request(
+                3, "associations.images", {"query": "cafe", "kind": "place", "page": 2}
+            )
+        )
+        assert page["more"] and calls == ["cafe"]
+        data = bytearray()
+        while True:
+            chunk = await api.handle(
+                Request(
+                    4, "associations.media", {"media_id": "test", "offset": len(data)}
+                )
+            )
+            assert len(encode_line(chunk)) < protocol.MAX_LINE_BYTES
+            data.extend(b64decode(cast(str, chunk["data"])))
+            if not chunk["more"]:
+                break
+        assert data == image
+        invalid: list[JsonObject] = [
+            {"media_id": "test", "offset": -1},
+            {"media_id": "test", "thumbnail": "true"},
+            {"media_id": "https://127.0.0.1/"},
+        ]
+        for params in invalid:
+            with pytest.raises(ProtocolDecodeError):
+                await api.handle(Request(5, "associations.media", params))
+        await api.associations.close()
 
     asyncio.run(scenario())
 
@@ -618,7 +707,9 @@ def test_docs_list_every_method_and_event() -> None:
     it, because nothing was watching.
     """
     docs = Path(__file__).resolve().parents[1] / "docs" / "macos.md"
-    text = docs.read_text(encoding="utf-8")
+    text = docs.read_text(encoding="utf-8") + (
+        docs.parent / "memory" / "MAC.md"
+    ).read_text(encoding="utf-8")
 
     missing_methods = sorted(m.value for m in Method if f"`{m.value}`" not in text)
     missing_events = sorted(e.value for e in Event if f"`{e.value}`" not in text)

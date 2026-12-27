@@ -56,3 +56,6 @@ class AnkiUpsertDecision:
     selected_definitions_en: tuple[str, ...]
     selected_examples_en: tuple[str, ...]
     image_path: str | None = None
+    image_credit: str = ""
+    memory_hint: str = ""
+    memory_reverse: bool = False

@@ -40,6 +40,21 @@ struct HistoryView: View {
         .contextMenu(forSelectionType: Int.self) { ids in
             if let id = ids.first, let item = model.history.first(where: { $0.entryId == id }) {
                 Button("Open") { onOpen(id) }
+                let scenes = model.memory.catalog.scenes(for: id, word: item.text)
+                if scenes.count > 1 {
+                    Menu("Saved Scenes") {
+                        ForEach(scenes) { scene in
+                            Button {
+                                openScene(scene.id)
+                            } label: {
+                                let title = scene.place.isEmpty ? scene.encounter.translation : scene.place
+                                Text("\(title) · \(scene.encounter.started.formatted(date: .abbreviated, time: .shortened))")
+                            }
+                        }
+                    }
+                } else if let scene = scenes.first {
+                    Button("Open Saved Scene") { openScene(scene.id) }
+                }
                 Divider()
                 Button("Copy Word") { Self.copy(item.text) }
                 Button("Copy Translation") { Self.copy(item.translation) }
@@ -79,6 +94,7 @@ struct HistoryView: View {
         .searchable(text: $query, placement: .toolbar)
         .frame(minWidth: 420, minHeight: 360)
         .task {
+            await model.memory.reload()
             await model.loadHistory()
             didLoad = true
         }
@@ -97,6 +113,8 @@ struct HistoryView: View {
     }
 
     private var needle: String { query.trimmingCharacters(in: .whitespaces) }
+
+    var openScene: (UUID) -> Void = { _ in }
 
     private func staleNotice(_ error: String) -> some View {
         VStack(spacing: 0) {

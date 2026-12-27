@@ -8,6 +8,11 @@ import TranslatorCore
 @Observable
 final class TranslationModel {
     let app: AppModel
+    let memoryLocation = MemoryLocation()
+    @ObservationIgnored var openMemory: (() -> Void)?
+    private(set) var restoredMemory: MemoryRecord?
+    private var memoryLookup = UUID()
+    private var memoryStart = Date()
     private let client: IPCClient
     private var ready: CheckedContinuation<Void, Error>?
     private var connectionError: IPCError?
@@ -87,6 +92,7 @@ final class TranslationModel {
 
     func close() {
         isClosed = true
+        memoryLocation.cancel()
         abandonUpsertPreparation()
         bannerDismissTask?.cancel()
         let waiting = ready
@@ -97,6 +103,11 @@ final class TranslationModel {
     }
 
     func translate(_ text: String) async {
+        memoryLookup = UUID()
+        memoryStart = Date()
+        restoredMemory = nil
+        memoryLocation.cancel()
+        if app.memory.location == .translation { memoryLocation.request() }
         Task { await app.refreshAnkiStatusForTranslation() }
         do {
             try await connect()
@@ -110,13 +121,41 @@ final class TranslationModel {
     }
 
     func selectHistory(_ entryId: Int) async throws {
+        let lookup = UUID()
+        memoryLookup = lookup
+        memoryStart = Date()
+        restoredMemory = nil
+        memoryLocation.cancel()
         try await connect()
-        guard !isClosed else { throw CancellationError() }
+        guard !isClosed, lookup == memoryLookup else { throw CancellationError() }
         let response = try await client.send(
             IPCMethod.historySelect, params: ["entry_id": entryId], as: TranslateResponse.self
         )
+        guard !isClosed, lookup == memoryLookup else { throw CancellationError() }
         apply(response)
+        let word = response.state.originalText
+        if let item = try? await app.memory.archive.catalog().scenes(for: entryId, word: word).first {
+            let saved = try? await app.memory.archive.scene(id: item.id)
+            guard !isClosed, lookup == memoryLookup, state.entryId == entryId,
+                  state.encounterId == response.state.encounterId else { throw CancellationError() }
+            restoredMemory = saved
+        }
         Task { await app.refreshAnkiStatusForTranslation() }
+    }
+
+    func makeEditor() -> MemoryEditorModel {
+        let encounter = restoredMemory?.encounter ?? MemoryEncounter(
+            id: state.encounterId ?? UUID(), entryId: state.entryId,
+            word: state.originalText, translation: state.translationText, started: memoryStart
+        )
+        let editor = MemoryEditorModel(encounter: encounter, library: app.memory, location: memoryLocation, restored: restoredMemory)
+        let request = activeRequestId
+        let encounterID = state.encounterId
+        editor.onSave = { [weak self] record in
+            guard let self, self.activeRequestId == request, self.state.encounterId == encounterID else { return }
+            self.restoredMemory = record
+        }
+        return editor
     }
 
     private func apply(_ response: TranslateResponse) {
@@ -223,7 +262,7 @@ final class TranslationModel {
         }
         await fields
         guard preparation == upsertPreparation else { return }
-        draftFieldIssues = noteType == app.settings.anki.model ? app.ankiFieldIssues : []
+        draftFieldIssues = noteType == app.settings.anki.model && noteType != "Translator Memory" ? app.ankiFieldIssues : []
         switch result {
         case let .success(response):
             upsertPreview = response.preview

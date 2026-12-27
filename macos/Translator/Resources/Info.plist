@@ -31,6 +31,12 @@
 	<!-- Reading the selection through Accessibility; the Services entry needs no permission. -->
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Translator reads the text you have selected so it can translate it.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>Translator can suggest nearby places for a memory scene when you opt in.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Translator can suggest nearby places for a memory scene when you opt in.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Translator uses the camera only when you choose to take a photo for a memory scene.</string>
 	<key>NSServices</key>
 	<array>
 		<dict>

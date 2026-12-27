@@ -5,12 +5,26 @@ import { Button } from '@/components/ui/button';
 import { LiquidGlassCard } from '@/components/ui/liquid-weather-glass';
 import type { Translation } from '@/lib/api';
 
-interface Props { query: string; result: Translation | null; loading: boolean; error: string; onClose: () => void; onRefresh: () => void; }
-export function TranslationPopup({ query, result, loading, error, onClose, onRefresh }: Props) {
+interface Props {
+  query: string;
+  result: Translation | null;
+  loading: boolean;
+  error: string;
+  onClose: () => void;
+  onRefresh: () => void;
+  onMemory: () => void;
+  saved: boolean;
+}
+export function TranslationPopup({ query, result, loading, error, onClose, onRefresh, onMemory, saved }: Props) {
   const reduce = useReducedMotion();
   const closeRef = useRef<HTMLButtonElement>(null);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState('');
+  const previousLoading = useRef(loading);
+  useEffect(() => {
+    if (loading && !previousLoading.current) closeRef.current?.focus({ preventScroll: true });
+    previousLoading.current = loading;
+  }, [loading]);
   useEffect(() => { closeRef.current?.focus({ preventScroll: true }); }, []);
   useEffect(() => { setCopied(false); setCopyError(''); }, [result]);
   return <motion.div className="popup-slot" initial={reduce ? false : { opacity: 0, scale: 0.97 }} animate={{ opacity: 1, scale: 1 }} transition={{ duration: 0.15, ease: [0.23, 1, 0.32, 1] }}>
@@ -29,11 +43,18 @@ export function TranslationPopup({ query, result, loading, error, onClose, onRef
           {result.examples.length > 0 && <section><h3>Examples</h3>{result.examples.map((example, i) => <p key={i}>{example}</p>)}</section>}
         </>}
       </div>
+      {result?.translation && !loading && <div className="memory-launch">
+        <Button size="sm" onClick={onMemory}>{saved ? 'Открыть ассоциацию' : 'Создать ассоциацию'}</Button>
+      </div>}
       <div className="popup-footer">
         <Button size="sm" variant="ghost" disabled={!result?.translation || loading} onClick={() => {
-          void navigator.clipboard.writeText(result?.translation ?? '').then(() => setCopied(true)).catch(() => setCopyError('Не удалось скопировать. Выделите перевод вручную.'));
+          if (!navigator.clipboard?.writeText) {
+            setCopyError('Не удалось скопировать. Выделите перевод вручную.');
+            return;
+          }
+          void navigator.clipboard.writeText(result?.translation ?? '').then(() => { setCopyError(''); setCopied(true); }).catch(() => setCopyError('Не удалось скопировать. Выделите перевод вручную.'));
         }}><Copy data-icon="inline-start" aria-hidden="true" />{copied ? 'Скопировано' : 'Копировать'}</Button>
-        <Button size="sm" variant="ghost" onClick={onRefresh} disabled={loading} aria-label="Повторить перевод и обновить примеры"><RefreshCw aria-hidden="true" /></Button>
+        <Button size="sm" variant="ghost" onClick={onRefresh} disabled={loading} aria-label="Повторить перевод и обновить примеры"><RefreshCw aria-hidden="true" />{error && 'Повторить'}</Button>
       </div>
       {copyError && <p role="status" className="copy-error">{copyError}</p>}
     </LiquidGlassCard>

@@ -39,23 +39,50 @@ h1 { font-size: clamp(2.8rem, 6vw, 4.3rem); line-height: 1.06; letter-spacing: -
 .video-empty:focus-visible, .video-frame video:focus-visible { outline-offset: -6px; }
 .video-empty > span { color: var(--secondary); font-size: .85rem; }
 .video-empty strong { font-size: .9rem; text-decoration: underline; text-underline-offset: 4px; }
-figcaption { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; column-gap: 16px; color: var(--secondary); font-size: .8rem; padding-top: 4px; }
-figcaption a { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; margin-left: auto; }
+.demo > figcaption { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; column-gap: 16px; color: var(--secondary); font-size: .8rem; padding-top: 4px; }
+.demo > figcaption a { display: inline-flex; align-items: center; gap: 6px; min-height: 44px; margin-left: auto; }
 .download { margin-top: 24px; }
+.download .try { background: var(--surface); color: var(--accent); border: 1px solid var(--line); margin-left: 8px; }
+.download .try:hover { color: var(--text); background: var(--surface); }
+.web-note { margin-top: 20px; font-size: .8rem; color: var(--secondary); line-height: 1.65; }
+.web-note a, .lesson-fallback a { color: var(--accent); font-weight: 560; }
+.web-note a { display: inline-block; font-size: .92rem; margin-bottom: 4px; }
+.lesson-fallback { max-width: 640px; margin: auto; padding: 22px 26px; border-radius: 20px; background: var(--surface); line-height: 1.6; font-family: system-ui, sans-serif; }
+.lesson-fallback h2 { margin: 0; font-size: 1.4rem; letter-spacing: -.025em; }
+.lesson-fallback p { margin-block: 12px; }
+.lesson-fallback a { display: inline-block; padding: 8px 18px 8px 0; }
+#root .demo-label { font-weight: 600; color: var(--secondary); white-space: nowrap; }
+#main > .hero, #main > .demo, #main > .technologies, .navigation, footer.wrap {
+  font-family: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+}
+#root { font-family: Montserrat, system-ui, sans-serif; }
+#root:not(:empty) { margin: 0 auto 54px; }
+#root .cloudscape { border-radius: 26px; }
+#root .hero-center h2 { font-size: clamp(1.7rem, 5vw, 3.8rem); }
+#root .menu-inner { max-width: calc(100% - 16px); }
+#root .demo-scene { margin-top: 0; }
+#root .faq-section { padding-bottom: 36px; }
 .button { display: inline-flex; align-items: center; justify-content: center; gap: 18px; padding: 13px 23px; min-height: 48px; border-radius: 9px; background: var(--accent); color: white; text-decoration: none; font-size: .9rem; font-weight: 560; transition: transform 150ms var(--ease), background-color 150ms; }
 .button:active { transform: scale(.98); }
 .button:focus-visible { transition: none; }
 .platform { color: var(--secondary); font-size: .8rem; line-height: 1.6; margin-top: 12px; }
 .platform span { display: block; }
-footer { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding-block: 22px; border-top: 1px solid var(--line); font-size: .68rem; color: var(--secondary); }
-footer a { color: var(--secondary); }
+footer.wrap { display: flex; align-items: center; justify-content: space-between; gap: 20px; padding-block: 22px; border-top: 1px solid var(--line); font-size: .68rem; color: var(--secondary); }
+footer.wrap a { color: var(--secondary); }
 @media (hover:hover) and (pointer:fine) { .button:hover { background: #004da9; text-decoration: none; } }
 @media (prefers-color-scheme:dark) {
   :root { --background:#151618; --text:#f2f3f5; --secondary:#abb3c0; --line:#35383f; --surface:rgba(35,38,44,.84); --accent:#3d95ff; }
-  .button { color:#0b1523; }
+  .download .button:not(.try) { background: #64aeff; color: #0b1523; }
+  .download .try, .web-note a, .lesson-fallback a { color: #92c7ff; }
 }
 @media (prefers-color-scheme:dark) and (hover:hover) and (pointer:fine) { .button:hover { background:#63aaff; } }
 @media (max-width:600px) {
+  .download .try { display: flex; width: fit-content; margin: 10px auto 0; }
+  #root .menu-bar { padding-inline: 0; }
+  #root .demo-scene { margin-top: 24px; }
+  #root .hero-center p { font-size: .69rem; }
+  #root .menu-links { gap: 6px; }
+  #root .menu-links .glass-button:disabled { display: none; }
   .wrap { width:calc(100% - 36px); }
   .navigation { padding-block:20px; }
   .hero { padding:36px 0 30px; }

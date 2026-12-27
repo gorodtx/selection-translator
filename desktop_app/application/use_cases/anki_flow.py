@@ -28,6 +28,13 @@ from desktop_app.application.use_cases.anki_upsert import (
 )
 from desktop_app.application.ports.interfaces import AnkiPort
 from desktop_app.config import AnkiConfig, AnkiFieldMap
+from desktop_app.infrastructure.anki.templates import (
+    MEMORY_BACK,
+    MEMORY_FRONT,
+    MEMORY_MODEL_CSS,
+    MEMORY_MODEL_FIELDS,
+    MEMORY_MODEL_NAME,
+)
 from translate_logic.shared.highlight import (
     HighlightSpec,
     build_highlight_spec,
@@ -166,11 +173,14 @@ class AnkiFlow:
                 try:
                     find_result = done.result()
                 except Exception as exc:
-                    del exc
-                    _finish(_fallback_preview())
+                    _finish(AnkiUpsertPreviewResult(None, _result_for_error(str(exc))))
                     return
                 if find_result.error is not None:
-                    _finish(_fallback_preview(find_result.deck_id))
+                    _finish(
+                        AnkiUpsertPreviewResult(
+                            None, _result_for_error(find_result.error)
+                        )
+                    )
                     return
                 note_ids = find_result.items
                 if not note_ids:
@@ -187,11 +197,22 @@ class AnkiFlow:
                     try:
                         details_result = done_details.result()
                     except Exception as exc:
-                        del exc
-                        _finish(_fallback_preview(find_result.deck_id))
+                        _finish(
+                            AnkiUpsertPreviewResult(None, _result_for_error(str(exc)))
+                        )
                         return
-                    if details_result.error is not None:
-                        _finish(_fallback_preview(find_result.deck_id))
+                    if details_result.error is not None or {
+                        item.note_id for item in details_result.items
+                    } != set(note_ids):
+                        _finish(
+                            AnkiUpsertPreviewResult(
+                                None,
+                                _result_for_error(
+                                    details_result.error
+                                    or "Couldn’t verify Anki notes. Try again."
+                                ),
+                            )
+                        )
                         return
                     # What the upsert sheet should offer: the fields this app
                     # is configured to write, plus whatever the matched note
@@ -354,6 +375,8 @@ class AnkiFlow:
         prepared_image, image_error = _prepare_image_for_upsert(
             original_text=original_text,
             image_path=decision.image_path if should_store_image else None,
+            credit=decision.image_credit,
+            for_recall=config.model == MEMORY_MODEL_NAME,
         )
         if image_error is not None:
             completion.set_result(_result_for_error(image_error))
@@ -369,6 +392,10 @@ class AnkiFlow:
                     field_map=effective_field_map,
                     image_html=image_html,
                 )
+                if config.model == MEMORY_MODEL_NAME and decision.memory_hint:
+                    fields["hint"] = html.escape(decision.memory_hint)
+                if config.model == MEMORY_MODEL_NAME and decision.memory_reverse:
+                    fields["reverse"] = "1"
                 add_future = self.service.add_note(
                     config.deck, config.model, fields, expected_deck_id=deck_id
                 )
@@ -448,6 +475,33 @@ class AnkiFlow:
         def _start_apply(error: AnkiResult | None) -> None:
             if error is not None:
                 completion.set_result(error)
+            elif prepared_image is None and config.model != MEMORY_MODEL_NAME:
+                _apply_with_image(None)
+            else:
+                self.service.model_field_names(config.model).add_done_callback(
+                    _on_fields
+                )
+
+        def _on_fields(done: Future[AnkiListResult]) -> None:
+            if completion.done():
+                return
+            try:
+                listed = done.result()
+            except Exception as exc:
+                completion.set_result(_result_for_error(str(exc)))
+                return
+            required = (
+                set(MEMORY_MODEL_FIELDS)
+                if config.model == MEMORY_MODEL_NAME
+                else {config.fields.image}
+            )
+            if listed.error is not None or not required.issubset(listed.items):
+                completion.set_result(
+                    _result_for_error(
+                        listed.error
+                        or "The selected note type has no matching image or memory fields."
+                    )
+                )
             elif prepared_image is None:
                 _apply_with_image(None)
             else:
@@ -496,6 +550,16 @@ class AnkiFlow:
         else:
             self._verify_deck_notes(preview, target_note_ids, completion, _start_apply)
         return completion
+
+    def create_memory_model(self) -> Future[AnkiCreateModelResult]:
+        # An opt-in note type. Never run the legacy cleanup or replace a template.
+        return self.service.create_model(
+            MEMORY_MODEL_NAME,
+            list(MEMORY_MODEL_FIELDS),
+            MEMORY_FRONT,
+            MEMORY_BACK,
+            MEMORY_MODEL_CSS,
+        )
 
     def create_model(
         self,
@@ -659,6 +723,10 @@ class AnkiFlow:
         )
 
         update_fields: dict[str, str] = {}
+        if config.model == MEMORY_MODEL_NAME and decision.memory_hint:
+            update_fields["hint"] = html.escape(decision.memory_hint)
+        if config.model == MEMORY_MODEL_NAME and decision.memory_reverse:
+            update_fields["reverse"] = "1"
         if not _same_values(existing_translations, next_translations):
             update_fields[fields.translation] = _format_translation_html(
                 tuple(next_translations)
@@ -978,8 +1046,29 @@ def _normalize_token(value: str) -> str:
     return _normalize_spaces(value).casefold()
 
 
+def _format_image_credit(line: str) -> str:
+    # The native editor puts the source URL immediately before the adaptation
+    # notice. Keep unstructured credits as plain, escaped text.
+    attribution, _, notice = line.rpartition(" · ")
+    label, _, source = attribution.rpartition(" · ")
+    if (
+        label
+        and notice == "Adapted in Translator"
+        and re.fullmatch(r"https://[A-Za-z0-9.-]+/[^\s<>\\\"]+", source)
+    ):
+        return (
+            f'<a href="{html.escape(source)}" rel="noreferrer">'
+            f"{html.escape(label)} ↗</a> · {html.escape(notice)}"
+        )
+    return html.escape(line)
+
+
 def _prepare_image_for_upsert(
-    *, original_text: str, image_path: str | None
+    *,
+    original_text: str,
+    image_path: str | None,
+    credit: str = "",
+    for_recall: bool = False,
 ) -> tuple[PreparedImage | None, str | None]:
     if not image_path:
         return None, None
@@ -1002,15 +1091,30 @@ def _prepare_image_for_upsert(
     if not safe_base:
         safe_base = "image"
     try:
-        resolved = path.resolve()
+        with path.open("rb") as stream:
+            data = stream.read(_MAX_IMAGE_BYTES + 1)
     except OSError:
-        resolved = path
-    digest_source = f"{resolved}:{stat.st_mtime_ns}:{stat.st_size}"
-    digest = hashlib.sha1(digest_source.encode("utf-8")).hexdigest()[:10]
-    media_filename = f"{safe_base[:40]}_{digest}{extension}"
-    alt = html.escape(_normalize_spaces(original_text) or "image", quote=True)
+        return None, "Image file is not accessible."
+    if len(data) != stat.st_size:
+        return None, "Image file changed. Choose it again."
+    digest = hashlib.sha256(data).hexdigest()[:24]
+    # The same image is also used on the question side of reverse cards.
+    # A missing image or a screen reader must not announce the English answer.
+    basename = "memory" if for_recall else safe_base[:40]
+    media_filename = f"{basename}_{digest}{extension}"
+    label = "Сцена для повторения" if for_recall else _normalize_spaces(original_text)
+    alt = html.escape(label or "image", quote=True)
     src = html.escape(media_filename, quote=True)
     html_tag = f'<img src="{src}" alt="{alt}">'
+    if credit:
+        attribution = "<br>".join(
+            _format_image_credit(line) for line in credit.splitlines()
+        )
+        html_tag = (
+            '<div class="mc-scene" style="min-width:0;width:100%">'
+            f'{html_tag}<div class="mc-credit" style="overflow-wrap:anywhere;'
+            f'font-size:0.68em;line-height:1.4">{attribution}</div></div>'
+        )
     return (
         PreparedImage(
             local_path=str(path),

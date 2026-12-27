@@ -21,8 +21,13 @@ function lexical(value: unknown): value is LexicalInfo {
   return record(value) && typeof value.headword === 'string' && typeof value.ipa_uk === 'string' && typeof value.ipa_us === 'string' && typeof value.source === 'string' && Array.isArray(value.entries) && value.entries.every(entry => record(entry) && typeof entry.pos === 'string' && Array.isArray(entry.senses) && entry.senses.every(sense => record(sense) && typeof sense.index === 'number' && typeof sense.label === 'string' && typeof sense.translation === 'string' && Array.isArray(sense.examples) && sense.examples.every(pair => record(pair) && typeof pair.en === 'string' && typeof pair.ru === 'string')));
 }
 
+export function apiUrl(path: string) {
+  const root = document.getElementById('root')?.dataset.surface === 'site' ? '../' : './';
+  return new URL('api/' + path, new URL(root, document.baseURI));
+}
+
 export async function translate(text: string, signal: AbortSignal): Promise<Translation> {
-  const response = await fetch(new URL('api/translate', new URL('./', document.baseURI)), {
+  const response = await fetch(apiUrl('translate'), {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }), signal,
   }).catch((error: unknown) => {
     if (signal.aborted) throw error;

@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from base64 import b64decode
+from io import BytesIO
 import json
 from pathlib import Path
 import tempfile
+from time import monotonic
 from typing import cast
+
+from PIL import Image
 
 
 def object_map(value: object) -> dict[str, object]:
@@ -21,8 +26,10 @@ async def request(
     writer: asyncio.StreamWriter,
     number: int,
     method: str,
+    params: dict[str, str | int | bool] | None = None,
 ) -> dict[str, object]:
-    writer.write((json.dumps({"id": number, "method": method}) + "\n").encode())
+    message = {"id": number, "method": method, "params": params or {}}
+    writer.write((json.dumps(message) + "\n").encode())
     await writer.drain()
     async with asyncio.timeout(10):
         for _ in range(1024):
@@ -32,12 +39,81 @@ async def request(
             reply = object_map(json.loads(line))
             if reply.get("id") == number:
                 if reply.get("ok") is not True:
-                    raise AssertionError(f"backend refused {method}")
+                    raise RuntimeError(f"backend refused {method}")
                 return object_map(reply["result"])
     raise AssertionError("backend event stream did not reach its reply")
 
 
-async def check_launcher(app: Path, name: str, report: Path) -> dict[str, object]:
+async def check_live_search(
+    reader: asyncio.StreamReader, writer: asyncio.StreamWriter, *, place: bool
+) -> dict[str, object]:
+    """Fetch real results via the bundle. This is deliberately separate from CI."""
+    query = "cafe interior" if place else "goose"
+    started = monotonic()
+    request_id = 1000 if place else 100
+    page = await request(
+        reader,
+        writer,
+        request_id,
+        "associations.images",
+        {"query": query, "kind": "place" if place else "object", "page": 1},
+    )
+    items = page["items"]
+    assert isinstance(items, list) and items, f"no results for {query}"
+    result: dict[str, object] = {
+        "query": query,
+        "matches": len(items),
+        "search_ms": round((monotonic() - started) * 1000),
+    }
+    for candidate in items[:4]:
+        item = object_map(candidate)
+        media_id = item["id"]
+        assert isinstance(media_id, str) and item["license"] and item["source"]
+        try:
+            for thumbnail in (True, False):
+                data = bytearray()
+                chunks = 0
+                while True:
+                    request_id += 1
+                    reply = await request(
+                        reader,
+                        writer,
+                        request_id,
+                        "associations.media",
+                        {
+                            "media_id": media_id,
+                            "thumbnail": thumbnail,
+                            "offset": len(data),
+                        },
+                    )
+                    payload = reply["data"]
+                    assert isinstance(payload, str) and payload
+                    data.extend(b64decode(payload, validate=True))
+                    chunks += 1
+                    assert len(data) <= 5 * 1024 * 1024 and chunks <= 10
+                    if reply["more"] is False:
+                        break
+                with Image.open(BytesIO(data), formats=["JPEG", "PNG"]) as image:
+                    assert Image.MIME[image.format or ""] == reply["mime"]
+                    assert max(image.size) <= (240 if thumbnail else 1600)
+                    image.verify()
+                    result["preview" if thumbnail else "full"] = {
+                        "pixels": list(image.size),
+                        "bytes": len(data),
+                        "chunks": chunks,
+                        "elapsed_ms": round((monotonic() - started) * 1000),
+                    }
+        except RuntimeError:
+            # Dead remote references must not hide a second usable result.
+            continue
+        result.update(source=item["source"], license=item["license"])
+        return result
+    raise AssertionError(f"no decodable media for {query}")
+
+
+async def check_launcher(
+    app: Path, name: str, report: Path, *, live_images: bool = False
+) -> dict[str, object]:
     executable = app / (
         "Contents/MacOS/TranslatorBackend"
         if name == "native"
@@ -70,6 +146,10 @@ async def check_launcher(app: Path, name: str, report: Path) -> dict[str, object
             "ANKI_CONNECT_URL": "http://127.0.0.1:1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
+        if live_images:
+            # Keep the optional live smoke within a single public provider.
+            environment["TRANSLATOR_IMAGE_SOURCE"] = "commons"
+            result["image_provider"] = "commons"
         log_path = report.with_name(report.stem + "-" + name + ".log")
         result.update(
             cwd=str(poison.parent), log=str(log_path), minimal_path=environment["PATH"]
@@ -93,7 +173,9 @@ async def check_launcher(app: Path, name: str, report: Path) -> dict[str, object
                                 f"launcher exited early: {process.returncode}"
                             )
                         await asyncio.sleep(0.1)
-                reader, writer = await asyncio.open_unix_connection(str(socket))
+                reader, writer = await asyncio.open_unix_connection(
+                    str(socket), limit=1024 * 1024
+                )
                 ping = await request(reader, writer, 1, "ping")
                 result["ping"] = ping
                 assert ping["pid"] == process.pid
@@ -107,8 +189,32 @@ async def check_launcher(app: Path, name: str, report: Path) -> dict[str, object
                     value is None for value in object_map(db["sources"]).values()
                 )
                 assert db["pending_bytes"] == 1_896_546_304
+                bank = await request(
+                    reader,
+                    writer,
+                    2,
+                    "associations.suggest",
+                    {"word": "bank", "meaning": "берег", "pos": "noun"},
+                )
+                synonyms = bank["synonyms"]
+                assert isinstance(synonyms, list) and "riverbank" in synonyms
+                pillow = await request(
+                    reader,
+                    writer,
+                    3,
+                    "associations.suggest",
+                    {"word": "pillow", "meaning": "подушка"},
+                )
+                sounds = pillow["sounds"]
+                assert isinstance(sounds, list) and "пила" in sounds
+                result["offline_associations"] = True
+                if live_images:
+                    result["live_images"] = [
+                        await check_live_search(reader, writer, place=place)
+                        for place in (False, True)
+                    ]
                 assert not marker.exists(), "launcher imported the poisoned cwd package"
-                await request(reader, writer, 2, "shutdown")
+                await request(reader, writer, 4, "shutdown")
                 assert await asyncio.wait_for(process.wait(), 15) == 0
                 assert not socket.exists()
                 result["result"] = "PASS"
@@ -139,13 +245,16 @@ async def check_launcher(app: Path, name: str, report: Path) -> dict[str, object
     return result
 
 
-async def check(app: Path, report: Path) -> int:
+async def check(app: Path, report: Path, *, live_images: bool = False) -> int:
     app = app.resolve(strict=True)
     report.parent.mkdir(parents=True, exist_ok=True)
     manifest = object_map(
         json.loads((app / "Contents/Resources/build-info.json").read_text())
     )
-    results = [await check_launcher(app, name, report) for name in ("native", "shell")]
+    results = [
+        await check_launcher(app, name, report, live_images=live_images)
+        for name in ("native", "shell")
+    ]
     verify = await asyncio.create_subprocess_exec(
         "/usr/bin/codesign",
         "--verify",
@@ -175,8 +284,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", required=True, type=Path)
     parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument(
+        "--live-images",
+        action="store_true",
+        help="Also search Wikimedia Commons for goose and cafe interior",
+    )
     arguments = parser.parse_args()
-    return asyncio.run(check(arguments.app, arguments.report))
+    return asyncio.run(
+        check(arguments.app, arguments.report, live_images=arguments.live_images)
+    )
 
 
 if __name__ == "__main__":

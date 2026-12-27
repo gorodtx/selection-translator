@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor
-final class AnkiDialogWindow: NSWindow {
+final class AnkiDialogWindow: MemoryEditorWindow {
     init(contentRect: CGRect, styleMask: NSWindow.StyleMask) {
         super.init(contentRect: contentRect, styleMask: styleMask, backing: .buffered, defer: false)
         level = .floating

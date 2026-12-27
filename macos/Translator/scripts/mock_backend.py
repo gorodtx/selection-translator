@@ -260,7 +260,7 @@ class Backend:
         handler = getattr(self, f"do_{method.replace('.', '_')}", None)
         if handler is None:
             raise KeyError(method)
-        return handler(params)
+        return cast(Json, handler(params))
 
     def do_ping(self, _: Json) -> Json:
         capabilities = {"history_persistence": True}

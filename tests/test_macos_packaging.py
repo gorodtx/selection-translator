@@ -83,6 +83,12 @@ def test_info_plist_declares_agent_service_and_minimum_os() -> None:
     assert plist["CFBundleVersion"] == "281"
     assert plist["LSUIElement"] is True
     assert plist["LSMinimumSystemVersion"] == "26.0"
+    assert (
+        plist["NSLocationUsageDescription"]
+        == plist["NSLocationWhenInUseUsageDescription"]
+    )
+    assert "opt in" in plist["NSLocationUsageDescription"]
+    assert "choose" in plist["NSCameraUsageDescription"]
     service = plist["NSServices"][0]
     assert service["NSMessage"] == "translateSelection"
     assert service["NSSendTypes"] == ["NSStringPboardType"]

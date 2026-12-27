@@ -2,7 +2,7 @@
 
 Проект изолирован в `/opt/translator/`, Compose project `translator`. Новый адрес: `https://translator.94.156.237.179.nip.io/`. Развёртывание выполняется только после source checks; доступность URL подтверждается отдельно.
 
-Источник — подтверждённый Git snapshot. Archive содержит только `web/`, `web_backend/`, `translate_logic/`, pyproject/lock и собственные deployment files; credentials, `.env`, `.git`, design drafts и пользовательские данные не передаются. Для сборки copy `deploy/translator/.dockerignore` в корень отдельного source snapshot.
+Источник — подтверждённый Git snapshot. В архив входят только `web/`, `site/`, `web_backend/`, `translate_logic/`, `pyproject.toml`, `uv.lock` и `deploy/translator/`. Секреты, `.env`, `.git`, черновики дизайна и пользовательские данные не передаются. Скопируйте `deploy/translator/.dockerignore` в корень отдельного архива исходников. Сборка использует `site/` для второго входа `/site/`. Обе страницы должны отображать фотографии при действующей политике `img-src 'self' data:`.
 
 ```sh
 cd /opt/translator/releases/<confirmed-source-sha>

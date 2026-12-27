@@ -8,6 +8,8 @@
 !web_backend/**
 !web/
 !web/**
+!site/
+!site/**
 !deploy/
 !deploy/translator/
 !deploy/translator/Dockerfile

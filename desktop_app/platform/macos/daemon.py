@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from base64 import b64encode
 from collections.abc import Awaitable, Callable
 import concurrent.futures
 import contextlib
@@ -21,6 +22,7 @@ from typing import Final
 
 from desktop_app.application.anki_status import AnkiActionResult
 from translate_logic.models import SourceToggles
+from translate_logic.associations import AssociationEngine
 from desktop_app.application.use_cases.anki_upsert import AnkiUpsertPreview
 from desktop_app.config import AppConfig, load_config, save_config
 from desktop_app.infrastructure.services.container import AppServices
@@ -175,6 +177,7 @@ class BackendApi:
         self._refresh_engines = refresh_engines
         self._refresh_engines_async = refresh_engines_async
         self._downloader = downloader
+        self.associations = AssociationEngine()
 
     def connect(self, peer: IpcConnection) -> tuple[RequestHandler, Callable[[], None]]:
         """Opt a Swift window into state and events owned by this socket."""
@@ -258,6 +261,12 @@ class BackendApi:
         )
         if method is Method.PING:
             return await self._ping(identity_only=params.get("identity_only") is True)
+        if method in {
+            Method.ASSOCIATIONS_SUGGEST,
+            Method.ASSOCIATIONS_IMAGES,
+            Method.ASSOCIATIONS_MEDIA,
+        }:
+            return await self._association(method, params)
         if method is Method.TRANSLATE:
             return _snapshot_json(session.translate(get_str(params, "text")))
         if method is Method.CANCEL or method is Method.CLOSE:
@@ -305,6 +314,9 @@ class BackendApi:
         if method is Method.ANKI_CREATE_MODEL:
             result = await self._await_reply(session.anki_create_model, _ANKI_TIMEOUT_S)
             return action_result_to_json(result)
+        if method is Method.ANKI_CREATE_MEMORY_MODEL:
+            await asyncio.wait_for(session.anki_create_memory_model(), _ANKI_TIMEOUT_S)
+            return {"model": "Translator Memory"}
         if method is Method.ANKI_PREPARE_UPSERT:
             draft_deck = get_str(params, "deck") if "deck" in params else None
             note_type = get_str(params, "note_type") if "note_type" in params else None
@@ -370,6 +382,68 @@ class BackendApi:
             return {}
         raise ProtocolDecodeError(ErrorCode.UNKNOWN_METHOD, f"Unhandled {method}.")
 
+    async def _association(self, method: Method, params: JsonObject) -> JsonObject:
+        try:
+            if method is Method.ASSOCIATIONS_SUGGEST:
+                suggestions = await self.associations.suggest(
+                    get_str(params, "word"),
+                    get_str(params, "meaning", required=False),
+                    get_str(params, "pos", required=False),
+                )
+                return {
+                    "synonyms": list(suggestions["synonyms"]),
+                    "related": list(suggestions["related"]),
+                    "sounds": list(suggestions["sounds"]),
+                    "actions": list(suggestions["actions"]),
+                }
+            if method is Method.ASSOCIATIONS_IMAGES:
+                page = await self.associations.images(
+                    get_str(params, "query"),
+                    get_str(params, "kind") if "kind" in params else "object",
+                    get_int(params, "page") if "page" in params else 1,
+                )
+                return {
+                    "items": [
+                        {
+                            "id": item["id"],
+                            "title": item["title"],
+                            "source": item["source"],
+                            "license": item["license"],
+                            "author": item["author"],
+                        }
+                        for item in page["items"]
+                    ],
+                    "more": page["more"],
+                }
+            thumbnail = params.get("thumbnail", False)
+            offset = get_int(params, "offset") if "offset" in params else 0
+            if not isinstance(thumbnail, bool) or offset < 0:
+                raise ValueError("Invalid media request")
+            data, mime = await self.associations.media(
+                get_str(params, "media_id"), thumbnail
+            )
+            if offset >= len(data):
+                raise ValueError("Invalid media offset")
+            # Keep each base64 frame well below the existing one-MiB NDJSON limit.
+            end = min(offset + 512 * 1024, len(data))
+            return {
+                "data": b64encode(data[offset:end]).decode("ascii"),
+                "mime": mime,
+                "more": end < len(data),
+            }
+        except KeyError as exc:
+            raise ProtocolDecodeError(
+                ErrorCode.NOT_READY, "Image expired. Search again."
+            ) from exc
+        except ValueError as exc:
+            raise ProtocolDecodeError(
+                ErrorCode.INVALID_PARAMS, "Invalid image or search."
+            ) from exc
+        except OSError as exc:
+            raise ProtocolDecodeError(
+                ErrorCode.NOT_READY, "Images unavailable. Try again or choose a file."
+            ) from exc
+
     async def _fresher_engines(self, engines: JsonObject) -> JsonObject:
         """A stale snapshot is either aged or absent, and they differ.
 
@@ -434,6 +508,7 @@ def _snapshot_json(snapshot: StateSnapshot) -> JsonObject:
             entry_id=snapshot.entry_id,
             lexical=snapshot.lexical,
             translation_raw=snapshot.translation_raw,
+            encounter_id=snapshot.encounter_id,
         ),
     }
 
@@ -544,6 +619,7 @@ class Daemon:
         finally:
             logger.info("backend shutting down")
             await server.stop()
+            await api.associations.close()
             downloader.cancel()
             await downloader.wait()
             session.cancel()

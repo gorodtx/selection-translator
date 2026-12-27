@@ -44,6 +44,11 @@ from desktop_app.infrastructure.anki.templates import (
     DEFAULT_MODEL_CSS,
     DEFAULT_MODEL_FIELDS,
     DEFAULT_MODEL_NAME,
+    MEMORY_MODEL_CSS,
+    MEMORY_MODEL_FIELDS,
+    MEMORY_MODEL_NAME,
+    MEMORY_REVERSE_FRONT,
+    MEMORY_REVERSE_BACK,
 )
 from desktop_app.infrastructure.services.runtime import AsyncRuntime
 from desktop_app.platform.macos.ipc.protocol import (
@@ -108,6 +113,86 @@ def anki() -> object:
 
 def _wait[T](future: Future[T]) -> T:
     return future.result(timeout=10)
+
+
+def test_memory_model_is_opt_in_and_keeps_other_models(
+    anki: tuple[FakeAnkiConnect, AnkiFlow], tmp_path: Path
+) -> None:
+    server, flow = anki
+    server.state.models["Custom"] = ["Secret", "Clue"]
+    assert _wait(flow.create_memory_model()).success
+    assert server.state.models["Custom"] == ["Secret", "Clue"]
+    assert server.state.models[MEMORY_MODEL_NAME] == MEMORY_MODEL_FIELDS
+    payload = next(
+        params for action, params in server.state.calls if action == "createModel"
+    )
+    templates = payload["cardTemplates"]
+    assert payload["css"] == MEMORY_MODEL_CSS
+    assert ".mc-front .mc-credit { display: none; }" in MEMORY_MODEL_CSS
+    assert isinstance(templates, list)
+    forward, reverse = templates
+    assert isinstance(forward, dict) and isinstance(reverse, dict)
+    assert isinstance(forward["Front"], str) and isinstance(forward["Back"], str)
+    assert "{{image}}" not in forward["Front"] and "{{image}}" in forward["Back"]
+    assert "{{hint:hint}}" in forward["Front"]
+    assert (
+        reverse["Front"] == MEMORY_REVERSE_FRONT
+        and reverse["Back"] == MEMORY_REVERSE_BACK
+    )
+    assert "{{#reverse}}" in MEMORY_REVERSE_FRONT and "{{word}}" in MEMORY_REVERSE_BACK
+    config = AnkiConfig(deck="English", model=MEMORY_MODEL_NAME, fields=FIELDS)
+    image = _png(tmp_path / "memory.png")
+    for word, enabled in (("bank", False), ("shore", True)):
+        preview = _wait(flow.prepare_upsert(config, word, _result())).preview
+        assert preview is not None
+        decision = anki_decision_from_json(
+            {
+                "create_new": True,
+                "image_path": str(image),
+                "image_credit": (
+                    "Author <name> · CC BY 4.0 · https://example.org/p?a=b&c=d · Adapted in Translator\n"
+                    "Invalid · javascript:alert(1) · Adapted in Translator"
+                ),
+                "memory_hint": "Look <here>",
+                "memory_reverse": enabled,
+            }
+        )
+        assert (
+            _wait(flow.apply_upsert(config, word, preview, decision)).outcome
+            is AnkiOutcome.SUCCESS
+        )
+        note = next(
+            note for note in server.state.notes.values() if note.fields["word"] == word
+        )
+        assert note.fields["hint"] == "Look &lt;here&gt;"
+        assert "Author &lt;name&gt; · CC BY 4.0" in note.fields["image"]
+        assert 'href="https://example.org/p?a=b&amp;c=d"' in note.fields["image"]
+        assert note.fields["image"].count("href=") == 1
+        assert word not in note.fields["image"]
+        assert 'alt="Сцена для повторения"' in note.fields["image"]
+        assert 'class="mc-credit"' in note.fields["image"]
+        assert bool(note.fields.get("reverse")) is enabled
+    assert all(action != "deleteModel" for action, _ in server.state.calls)
+
+
+def test_missing_image_field_and_oversize_never_upload(
+    anki: tuple[FakeAnkiConnect, AnkiFlow], tmp_path: Path
+) -> None:
+    server, flow = anki
+    server.state.models[DEFAULT_MODEL_NAME] = list(DEFAULT_MODEL_FIELDS)
+    config = AnkiConfig(deck="English", model=DEFAULT_MODEL_NAME, fields=FIELDS)
+    preview = _wait(flow.prepare_upsert(config, "bank", _result())).preview
+    assert preview is not None
+    image = _png(tmp_path / "memory.png")
+    decision = anki_decision_from_json({"create_new": True, "image_path": str(image)})
+    server.state.models[DEFAULT_MODEL_NAME].remove("image")
+    result = _wait(flow.apply_upsert(config, "bank", preview, decision))
+    assert result.outcome is AnkiOutcome.ERROR and "image" in (result.message or "")
+    server.state.models[DEFAULT_MODEL_NAME].append("image")
+    image.write_bytes(b"X" * (5 * 1024 * 1024 + 1))
+    result = _wait(flow.apply_upsert(config, "bank", preview, decision))
+    assert result.outcome is AnkiOutcome.ERROR and "5 MB" in (result.message or "")
+    assert not server.state.media and not server.state.notes
 
 
 def test_model_is_created_over_the_wire(anki: tuple[FakeAnkiConnect, AnkiFlow]) -> None:
@@ -714,6 +799,11 @@ def test_merge_keeps_what_was_on_the_note(
     assert merged == "старый перевод; берег"
 
 
+def _runtime(flow: AnkiFlow) -> AsyncRuntime:
+    assert isinstance(flow.service, AnkiService)
+    return flow.service.runtime
+
+
 def test_model_fields_come_from_anki_and_say_when_they_cannot(
     anki: tuple[FakeAnkiConnect, AnkiFlow],
 ) -> None:
@@ -732,7 +822,7 @@ def test_model_fields_come_from_anki_and_say_when_they_cannot(
             config=AppConfig(
                 languages=LanguageConfig(source="en", target="ru"), anki=config
             ),
-            runtime=use.service.runtime,
+            runtime=_runtime(use),
             anki_flow=use,
             on_save=lambda _: None,
         )
@@ -774,7 +864,7 @@ def test_model_fields_tells_a_closed_anki_from_an_unknown_note_type(
                 languages=LanguageConfig(source="en", target="ru"),
                 anki=AnkiConfig(deck="English", model=model, fields=FIELDS),
             ),
-            runtime=use.service.runtime,
+            runtime=_runtime(use),
             anki_flow=use,
             on_save=lambda _: None,
         )
@@ -793,7 +883,7 @@ def test_model_fields_tells_a_closed_anki_from_an_unknown_note_type(
 
     # Anki closed: same empty list, but the reason is there to be read.
     down = AnkiService(
-        flow.service.runtime, timeout_seconds=1.0, base_url="http://127.0.0.1:1"
+        _runtime(flow), timeout_seconds=1.0, base_url="http://127.0.0.1:1"
     )
     try:
         unreachable = ask(AnkiFlow(service=down), "Translator")
@@ -812,7 +902,7 @@ def _settings_flow(
             languages=LanguageConfig(source="en", target="ru"),
             anki=AnkiConfig(deck="English", model=model, fields=FIELDS),
         ),
-        runtime=flow.service.runtime,
+        runtime=_runtime(flow),
         anki_flow=flow,
         on_save=(saved.append if saved is not None else lambda _: None),
     )
@@ -853,7 +943,7 @@ def test_model_names_list_the_collections_note_types(
     assert second == first
 
     down = AnkiService(
-        flow.service.runtime, timeout_seconds=1.0, base_url="http://127.0.0.1:1"
+        _runtime(flow), timeout_seconds=1.0, base_url="http://127.0.0.1:1"
     )
     try:
         closed = _collect(_settings_flow(AnkiFlow(service=down), "").list_model_names)

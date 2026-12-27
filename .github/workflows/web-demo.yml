@@ -2,9 +2,20 @@ name: Browser demo
 on:
   push:
     branches: [main]
-    paths: [web/**, web_backend/**, deploy/translator/**, tests/test_web_backend.py, pyproject.toml, uv.lock, .github/workflows/web-demo.yml]
+    paths: &web_paths
+      - web/**
+      - site/**
+      - web_backend/**
+      - deploy/translator/**
+      - translate_logic/**
+      - tests/test_web_backend*.py
+      - tests/test_associations.py
+      - tests/test_memory_lexicon.py
+      - pyproject.toml
+      - uv.lock
+      - .github/workflows/web-demo.yml
   pull_request:
-    paths: [web/**, web_backend/**, deploy/translator/**, tests/test_web_backend.py, pyproject.toml, uv.lock, .github/workflows/web-demo.yml]
+    paths: *web_paths
 permissions:
   contents: read
 jobs:
@@ -21,12 +32,14 @@ jobs:
         working-directory: web
       - run: npm run check && npm test -- --maxWorkers=1 && npm run build
         working-directory: web
+      - run: npx playwright install --with-deps chromium && npm run test:memory
+        working-directory: web
   backend:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
       - run: uv sync --frozen --dev --group web
-      - run: uv run --no-sync ruff check web_backend tests/test_web_backend.py
-      - run: uv run --no-sync python -m mypy --strict web_backend
-      - run: uv run --no-sync python -m pytest tests/test_web_backend.py -q
+      - run: uv run --no-sync ruff check web_backend translate_logic tests/test_web_backend*.py tests/test_associations.py tests/test_memory_lexicon.py
+      - run: uv run --no-sync python -m mypy --strict web_backend translate_logic
+      - run: uv run --no-sync python -m pytest tests/test_web_backend*.py tests/test_associations.py tests/test_memory_lexicon.py -q

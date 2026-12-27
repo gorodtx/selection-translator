@@ -10,7 +10,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from concurrent.futures import Future
+import asyncio
 from dataclasses import dataclass, replace
+from uuid import uuid4
 
 from desktop_app.application.anki_status import AnkiActionResult, AnkiStatus
 from desktop_app.application.dispatch import Dispatch
@@ -30,9 +32,12 @@ from desktop_app.application.view_state import (
     TranslationPresenter,
     TranslationViewState,
 )
-from desktop_app.config import AnkiConfig, AppConfig
+from desktop_app.config import AnkiConfig, AnkiFieldMap, AppConfig
 from desktop_app.infrastructure.anki import AnkiListResult
-from desktop_app.infrastructure.anki.templates import DEFAULT_MODEL_NAME
+from desktop_app.infrastructure.anki.templates import (
+    DEFAULT_MODEL_NAME,
+    MEMORY_MODEL_NAME,
+)
 from desktop_app.infrastructure.notifications import messages as notify_messages
 from desktop_app.infrastructure.notifications.models import Notification
 from desktop_app.infrastructure.services.container import AppServices
@@ -70,6 +75,7 @@ class StateSnapshot:
     entry_id: int | None
     lexical: LexicalInfo | None = None
     translation_raw: str | None = None
+    encounter_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +119,7 @@ class BackendSession:
         self._translation_users = {} if translation_users is None else translation_users
         self._examples_future: Future[ExampleRefreshResult] | None = None
         self._pending_preview: tuple[AnkiUpsertPreview, AnkiConfig] | None = None
+        self._encounter_id: str | None = None
         self._anki_available = True
         self._settings = (
             settings_flow
@@ -157,6 +164,7 @@ class BackendSession:
             entry_id=self._state.memory.entry_id,
             lexical=self._current_lexical(),
             translation_raw=self._current_translation_raw(),
+            encounter_id=self._encounter_id,
         )
 
     # --- translation ----------------------------------------------------------
@@ -182,6 +190,8 @@ class BackendSession:
             self._notify(notify_messages.no_sources_enabled())
             self._emit_state(Phase.ERROR)
             return self.snapshot()
+        # A cache hit or a shared translation future is still a new encounter.
+        self._encounter_id = str(uuid4())
         if (
             self._lookup_sources == self._config.sources
             and self._state.memory.can_reuse(
@@ -333,6 +343,7 @@ class BackendSession:
         if item.result.status is not TranslationStatus.SUCCESS:
             raise SessionError(ErrorCode.NO_ACTIVE_ENTRY, "Entry has no translation.")
         self.cancel()
+        self._encounter_id = None
         self._state.request.next_id()
         self._lookup_sources = self._config.sources
         self._state.memory.set_entry(item)
@@ -470,6 +481,22 @@ class BackendSession:
     def anki_create_model(self, reply: Callable[[AnkiActionResult], None]) -> None:
         self._settings.create_model(reply)
 
+    async def anki_create_memory_model(self) -> None:
+        flow = self._services.anki_flow
+        names = await asyncio.wrap_future(flow.model_names())
+        if names.error is not None:
+            raise SessionError(ErrorCode.ANKI, names.error)
+        if any(name.casefold() == MEMORY_MODEL_NAME.casefold() for name in names.items):
+            raise SessionError(
+                ErrorCode.ANKI,
+                "Translator Memory already exists. Choose it in Note Type.",
+            )
+        created = await asyncio.wrap_future(flow.create_memory_model())
+        if not created.success:
+            raise SessionError(
+                ErrorCode.ANKI, created.error or "Couldn’t create Translator Memory."
+            )
+
     def anki_prepare_upsert(
         self,
         reply: Callable[[AnkiUpsertPreview | None, str | None], None],
@@ -482,6 +509,17 @@ class BackendSession:
             config = replace(config, deck=deck)
         if note_type is not None:
             config = replace(config, model=note_type)
+        if config.model == MEMORY_MODEL_NAME:
+            config = replace(
+                config,
+                fields=AnkiFieldMap(
+                    word="word",
+                    translation="translation",
+                    definitions_en="definitions_en",
+                    example_en="example_en",
+                    image="image",
+                ),
+            )
         self._pending_preview = None
         result = self._state.memory.result
         if result is None or result.status is not TranslationStatus.SUCCESS:
@@ -533,6 +571,8 @@ class BackendSession:
         if pending is None:
             raise SessionError(ErrorCode.NO_ACTIVE_ENTRY, "Prepare an upsert first.")
         preview, config = pending
+        # Every retry needs a fresh read of the deck, including a lost reply.
+        self._pending_preview = None
         request_id = self._state.request.current_id
         replied = False
 
@@ -599,6 +639,7 @@ class BackendSession:
                 entry_id=self._state.memory.entry_id,
                 lexical=self._current_lexical(),
                 translation_raw=self._current_translation_raw(),
+                encounter_id=self._encounter_id,
             ),
         )
 

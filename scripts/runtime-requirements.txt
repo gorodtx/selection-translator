@@ -1,1 +1,2 @@
 aiohttp==3.13.2
+pillow==12.3.0

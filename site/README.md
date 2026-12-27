@@ -1,6 +1,6 @@
 # Лендинг Translator
 
-Минимальный русский сайт без сборщика/зависимостей, внешних fonts/analytics. Сейчас **LOGO_APPROVED_INTEGRATED; USER_VIDEO_INTEGRATED**: Translator Mono сохранён, пользовательская запись подключена к настоящему плееру. Generated demo/Canvas/fixture/DB endpoint в active site отсутствуют.
+Лендинг Translator с оригинальным знаком Mono, записью приложения и экспериментальным редактором ассоциаций. Демо доступно в собранной версии через тот же FastAPI, что и [веб-страница](../web/README.md). Пакет приложения и веб-демо имеют отдельные точки входа.
 
 ## Локальный preview
 
@@ -8,7 +8,7 @@
 uv run --no-project python -m http.server 8765 --bind 127.0.0.1 --directory site
 ```
 
-Открыть `http://127.0.0.1:8765/`. Это статическая presentation, не приложение и не публичный deployment. `file://` не подходит для ES modules. JavaScript проверяется `node --check site/app.js` и `node --check site/media.js`; HTML/assets/links и desktop/mobile/keyboard/media preferences проверяются отдельно в browser.
+Открыть `http://127.0.0.1:8765/` для проверки статического варианта с видео и ссылками. Для полной версии выполнить `npm run build` в `web/`, запустить локальный FastAPI из корня по [инструкции](../web/README.md) и открыть `http://127.0.0.1:8766/site/`. В корне того же сервера открывается веб-демо. Обе страницы используют одну сборку React и одни маршруты API.
 
 Поднимать preview только на время реальной разработки или проверки. После завершения остановить свой сервер через Ctrl+C либо по заранее подтверждённому собственному PID и проверить, что listener исчез. Фоновый preview «для просмотра» не оставлять.
 
@@ -22,9 +22,9 @@ Favicon [SVG](assets/favicon.svg) использует Tiny geometry; [ICO](asse
 
 ## Статический hosting и границы
 
-Публикуемая директория — `site/`, entry `index.html`; relative asset links поддерживают root/subpath hosting. Выбор host/DNS/deploy и Git delivery принадлежит Root. Из этого процесса ни deployment, ни публичный URL не создавались. На hosting нужны корректные MIME (`.js`, `.mp4`, `.webm`, `.vtt`), byte-range для video, HTTPS и cache policy после actual asset. Желательный CSP: default-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'. Проверить отдельно после публикации; static preview не доказывает headers/CDN/ranges.
+Сборка `web/dist/` содержит входы `index.html` и `site/index.html`. Скрипт [build-landing.mjs](../web/scripts/build-landing.mjs) подставляет в шаблон лендинга файлы из манифеста Vite, копирует исходное видео, логотип, стили и плеер. Относительные ссылки на ресурсы и API сохраняют общий префикс. Прямой запуск `site/` сохраняет статический вариант. Для миниатюр достаточно действующего правила `img-src 'self' data:`. Редактор открывает встроенные примеры с того же сайта, а сетевые миниатюры JPEG, PNG и WebP размером до 512 КиБ читает через FileReader. Проверка `npm run test:memory` выполняется с политикой из [блока Caddy](../deploy/translator/Caddyfile.block). Видео требует корректный MIME и поддержку диапазонов байтов.
 
-Для Mac доступен предварительный выпуск macos-v0.3.1-rc.4 (сборка 440, Apple Silicon, macOS 26+, DMG 28,00 МБ). При смене опубликованного пакета одновременно обновите три ссылки, текст под основной кнопкой и значения `data-release` / `data-channel` на `main`. GitHub `/releases/latest` пропускает предварительные выпуски. Для Linux сохранена ссылка GNOME / Arch. [Выпуск](https://github.com/gorodtx/selection-translator/releases/tag/macos-v0.3.1-rc.4) · [Инструкция установки](https://github.com/gorodtx/selection_translator_anki/blob/main/docs/macos.md).
+Для Mac доступен предварительный выпуск macos-v0.3.1-rc.4 (сборка 440, Apple Silicon, macOS 26+, DMG 28,00 МБ). При смене опубликованного пакета одновременно обновите три ссылки, текст под основной кнопкой и значения `data-release` / `data-channel` на `main`. GitHub `/releases/latest` пропускает предварительные выпуски. Для Linux сохранена ссылка GNOME / Arch. [Выпуск](https://github.com/gorodtx/selection-translator/releases/tag/macos-v0.3.1-rc.4) · [Инструкция установки](https://github.com/gorodtx/selection-translator/blob/main/docs/macos.md).
 
 ## Анонимный подсчёт просмотров и скачиваний
 

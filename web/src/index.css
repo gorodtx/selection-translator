@@ -39,7 +39,7 @@ button:focus-visible, a:focus-visible, textarea:focus-visible, [tabindex]:focus-
 .curved-text text { pointer-events: auto; font-family: Montserrat, sans-serif; font-weight: 650; fill: var(--foreground); user-select: text; -webkit-user-select: text; cursor: text; }
 .hero-center { position: absolute; top: 50%; left: 50%; transform: translate(-50%,-50%); width: 55%; text-align: center; pointer-events: none; }
 .hero-center img { display: block; margin: 0 auto 18px; border-radius: 14px; }
-.hero-center h1 { font-size: clamp(2rem,5vw,3.8rem); font-weight: 620; letter-spacing: -.055em; line-height: 1.05; margin: 0; }
+.hero-center h1, .hero-center h2 { font-size: clamp(2rem,5vw,3.8rem); font-weight: 620; letter-spacing: -.055em; line-height: 1.05; margin: 0; }
 .hero-center p { color: var(--secondary); font-size: .86rem; line-height: 1.75; margin-top: 18px; font-weight: 450; }
 .demo-controls { display: flex; gap: 10px; align-items: center; justify-content: center; position: relative; }
 .glass-button { position: relative; border: 1px solid var(--edge); border-radius: 12px; font-size: .84rem; font-weight: 580; background: var(--surface); color: var(--foreground); box-shadow: inset 1px 1px 0 var(--edge), inset -1px -1px 0 var(--edge), 0 4px 14px #213c5409; backdrop-filter: blur(18px) saturate(145%); transition: transform 100ms var(--ease), background-color 140ms var(--ease); }
@@ -108,6 +108,7 @@ footer { display: flex; align-items: center; justify-content: space-between; gap
   .menu-bar { padding: 12px 12px 0; }
   .menu-inner { padding: 5px 10px; gap: 8px; font-size: .7rem; }
   .menu-links { gap: 9px; }
+  .menu-links .glass-button:disabled { display: none; }
   .menu-label { display: none; }
   .brand { gap: 6px; }
   .brand img { width: 22px; height: 22px; }
@@ -116,7 +117,7 @@ footer { display: flex; align-items: center; justify-content: space-between; gap
   .demo-scene[data-long=true] { margin-bottom: 6px; }
   .hero-center { width: 60%; }
   .hero-center img { width: 42px; height: 42px; margin-bottom: 12px; border-radius: 10px; }
-  .hero-center h1 { font-size: 2rem; }
+  .hero-center h1, .hero-center h2 { font-size: 2rem; }
   .hero-center p { margin-top: 12px; font-size: .68rem; line-height: 1.6; }
   .popup-slot { width: 63%; }
   .popup-header { padding: 10px 8px 5px 12px; gap: 5px; }

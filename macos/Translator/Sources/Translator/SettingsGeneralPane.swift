@@ -61,6 +61,16 @@ struct GeneralSettingsPane: View {
                 captureShortcutStatus
             }
 
+            SettingsSection(title: "Memory") {
+                Picker("Location", selection: Binding(
+                    get: { model.memory.location }, set: { model.memory.location = $0 }
+                )) {
+                    ForEach(MemoryLocationMode.allCases, id: \.self) { mode in Text(mode.title).tag(mode) }
+                }
+                .labelsHidden()
+                SettingsNote("Optional one-time location for nearby places. Image searches use place names only.")
+            }
+
             SettingsSection(title: "Startup") {
                 // Read from the system every time the window becomes key: the user can
                 // change it in System Settings and the app is never told.

@@ -4,6 +4,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import importlib
 from pathlib import Path
+import re
 from typing import Protocol, cast
 
 
@@ -31,6 +32,28 @@ class Runtime(Protocol):
         max_decoding_length: int,
         replace_unknowns: bool,
     ) -> list[Hypothesis]: ...
+
+
+# OPUS-MT can silently drop later sentences when given a paragraph as one
+# sequence. Keep ambiguous boundaries (titles, initials, ellipses) together.
+_BOUNDARY = re.compile(r"(?<=[.!?])\s+(?=[A-Z])")
+_ABBREVIATION = re.compile(
+    r"(?:\b(?:mr|mrs|ms|dr|prof|sr|jr|st|vs|etc|fig|no|inc|ltd)|\b[a-z]|\.)\.$",
+    re.IGNORECASE,
+)
+
+
+def _sentences(text: str) -> list[str]:
+    parts: list[str] = []
+    start = 0
+    for boundary in _BOUNDARY.finditer(text):
+        sentence = text[start : boundary.start()]
+        if _ABBREVIATION.search(sentence):
+            continue
+        parts.append(sentence)
+        start = boundary.end()
+    parts.append(text[start:])
+    return parts
 
 
 class OfflineTranslator:
@@ -70,7 +93,7 @@ class OfflineTranslator:
         if self._runtime is None:
             ct2 = importlib.import_module("ctranslate2")
             spm = importlib.import_module("sentencepiece")
-            self._runtime = cast(
+            runtime = cast(
                 Runtime,
                 ct2.Translator(
                     str(self.path),
@@ -89,12 +112,23 @@ class OfflineTranslator:
                 Tokenizer,
                 spm.SentencePieceProcessor(model_file=str(self.path / "target.spm")),
             )
+            self._runtime = runtime
         assert self._source is not None and self._target is not None
-        tokens = self._source.encode(text, out_type=str)
+        tokens = [self._source.encode(part, out_type=str) for part in _sentences(text)]
         result = self._runtime.translate_batch(
-            [tokens], beam_size=1, max_decoding_length=128, replace_unknowns=True
+            tokens, beam_size=1, max_decoding_length=128, replace_unknowns=True
         )
-        return self._target.decode(result[0].hypotheses[0]).strip()
+        if len(result) != len(tokens):
+            raise RuntimeError("Incomplete translation batch")
+        translations: list[str] = []
+        for item in result:
+            if not item.hypotheses or not item.hypotheses[0]:
+                raise RuntimeError("Missing translation hypothesis")
+            translated = self._target.decode(item.hypotheses[0]).strip()
+            if not translated:
+                raise RuntimeError("Empty sentence translation")
+            translations.append(translated)
+        return " ".join(translations)
 
     def close(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)

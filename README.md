@@ -33,6 +33,12 @@
 
 <picture><img src="docs/assets/translator-film.avif" width="100%" alt="Ролик о Translator: выделенное слово переводится прямо под курсором"></picture>
 
+<p align="center">
+  <a href="docs/anki-memory.md">Как связать слово с образом и местом встречи</a> ·
+  <a href="docs/memory/TRY.md">Попробовать на примере</a> ·
+  <a href="docs/memory/EPIC-06-TRANSLATOR-MEMORY.md">Эпик 06</a>
+</p>
+
 <h2 align="center">Офлайн-базы</h2>
 
 <div align="center">

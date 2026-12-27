@@ -8,6 +8,7 @@ public struct AnkiImageAttachment: Sendable {
 
     public let name: String
     private let data: Data
+    public var imageData: Data { data }
     private let fileExtension: String
 
     public enum Failure: LocalizedError {

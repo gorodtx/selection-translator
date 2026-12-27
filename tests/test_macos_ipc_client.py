@@ -118,7 +118,22 @@ import TranslatorCore
 @pytest.fixture(scope="module")
 def client_harness(tmp_path_factory: pytest.TempPathFactory) -> Path:
     subprocess.run(
-        ["swift", "build", "-c", "release", "--package-path", str(PACKAGE)],
+        [
+            "swift",
+            "build",
+            "-c",
+            "release",
+            "--package-path",
+            str(PACKAGE),
+            "--target",
+            "TranslatorCore",
+            "--jobs",
+            "1",
+            "-Xswiftc",
+            "-disable-batch-mode",
+            "-Xswiftc",
+            "-no-whole-module-optimization",
+        ],
         check=True,
         capture_output=True,
     )
@@ -174,6 +189,8 @@ async def exercise(
         assert task is not None
         first_connection = not tasks
         tasks.append(task)
+        transport = writer.transport
+        assert isinstance(transport, asyncio.Transport)
         if timeout_write and first_connection:
             peer_socket = writer.get_extra_info("socket")
             peer_socket.setsockopt(
@@ -196,9 +213,9 @@ async def exercise(
                 # Keep the writer under backpressure until its timeout closes the
                 # first socket and the replacement has actually handshaken.
                 first_byte = await reader.readexactly(1)
-                writer.transport.pause_reading()
+                transport.pause_reading()
                 await asyncio.wait_for(reconnected.wait(), 5)
-                writer.transport.resume_reading()
+                transport.resume_reading()
                 remainder = first_byte + await reader.read()
                 assert b"\n" not in remainder, (
                     "first socket received a complete command"
@@ -212,7 +229,7 @@ async def exercise(
                 # The reader stays open with a full receive buffer, as an unresponsive
                 # backend would. The client must still close and reconnect immediately.
                 await reader.readexactly(1)
-                writer.transport.pause_reading()
+                transport.pause_reading()
                 socket.with_suffix(".sock.writing").touch()
                 await asyncio.Future[None]()
             while raw := await reader.readline():

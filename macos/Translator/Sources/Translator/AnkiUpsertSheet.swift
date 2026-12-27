@@ -44,10 +44,12 @@ struct AnkiUpsertSheet: View {
     @State private var definitionsAction: FieldAction = .mergeUniqueSelected
     @State private var examplesAction: FieldAction = .mergeUniqueSelected
     @State private var imageAction: ImageAction = .keepExisting
+    @State private var editor: MemoryEditorModel?
+    @State private var reverse = false
+    @State private var checkBeforeRetry = false
+    #if ANKI_DELAYED_RESPONSE_PROBE
     @State private var attachment: AnkiStagedImage?
-    @State private var previewImagePath: String?
-    @State private var imageNotice: ImageNotice?
-    @State private var imageTask: Task<Void, Never>?
+    #endif
     @State private var createNew = true
     @State private var targetNoteIds: Set<Int> = []
     @State private var isApplying = false
@@ -59,10 +61,6 @@ struct AnkiUpsertSheet: View {
     @State private var draftNoteType: String?
 
     private enum ManualInput: Hashable { case synonym, definition, example, description }
-    private enum ImageNotice {
-        case waiting, checking, error(String)
-    }
-
     var body: some View {
         VStack(spacing: 0) {
             switch phase {
@@ -108,10 +106,6 @@ struct AnkiUpsertSheet: View {
             footer
         }
         .frame(width: Self.width)
-        .background {
-            AnkiImagePaste(isEnabled: phase == .ready && !isApplying, receive: pasteImage)
-                .frame(width: 0, height: 0)
-        }
         .onAppear { prepare() }
         .onDisappear {
             preparation = UUID()
@@ -137,6 +131,7 @@ struct AnkiUpsertSheet: View {
         }
         // A lookup can finish while its own Add to Anki window is open.
         .onChange(of: lookup) { followLookup() }
+        .onChange(of: editor?.draft.scene.visible) { _, _ in imageAction = .keepExisting }
     }
 
     // MARK: - The lookup underneath
@@ -147,7 +142,8 @@ struct AnkiUpsertSheet: View {
             text: model.state.originalText.trimmingCharacters(in: .whitespacesAndNewlines),
             requestId: model.activeRequestId,
             closedSessions: model.isClosed ? 1 : 0,
-            finished: !model.state.loading
+            finished: !model.state.loading,
+            encounter: model.state.encounterId
         )
     }
 
@@ -171,6 +167,8 @@ struct AnkiUpsertSheet: View {
         case .keep:
             break
         case .wait:
+            editor?.close()
+            editor = nil
             preparation = UUID()
             model.abandonUpsertPreparation()
             applyFailure = nil
@@ -196,8 +194,14 @@ struct AnkiUpsertSheet: View {
     private func form(_ preview: UpsertPreview) -> some View {
         VStack(spacing: 0) {
             ScrollView {
-                SettingsPane {
-                    sections(preview)
+                VStack(spacing: 0) {
+                    if let editor {
+                        MemoryEditor(editor: editor, lexical: model.state.apple,
+                                     definitions: model.state.definitionsItems, compact: formCap < 600)
+                            .padding(.horizontal, Self.sideMargin)
+                            .padding(.top, 16)
+                    }
+                    SettingsPane { sections(preview) }
                 }
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { formHeight = $0 }
             }
@@ -224,6 +228,21 @@ struct AnkiUpsertSheet: View {
             } else {
                 Text(draftNoteType ?? model.app.settings.anki.model)
             }
+            if draftNoteType == "Translator Memory" {
+                Toggle("Add a reverse recall card", isOn: $reverse)
+                SettingsNote("The scene is revealed after recall. Add a hint under Meaning and associations.")
+            } else if !model.app.ankiNoteTypes.contains("Translator Memory") {
+                Button("Create Translator Memory…") {
+                    Task {
+                        guard await model.app.createMemoryModel() else {
+                            applyFailure = model.app.banner?.text
+                            return
+                        }
+                        draftNoteType = "Translator Memory"
+                        prepare()
+                    }
+                }.disabled(isApplying)
+            }
         }
 
         SettingsDivider()
@@ -245,7 +264,17 @@ struct AnkiUpsertSheet: View {
             manualField("Add example", text: $exampleInput, focus: .example, submit: addExample)
             manualField("Description (optional)", text: $descriptionInput, focus: .description, submit: addExample)
         }
-        SettingsSection(title: "Image") { imageControls(hasMatches: !preview.matches.isEmpty) }
+        if !preview.matches.isEmpty, editor?.draft.scene.visible.isEmpty == false {
+            SettingsSection(title: "Image") {
+                SettingsToggle(
+                    title: "Replace the image on existing notes",
+                    isOn: Binding(
+                        get: { imageAction == .replaceWithSelected },
+                        set: { imageAction = $0 ? .replaceWithSelected : .keepExisting }
+                    )
+                ).disabled(createNew || isApplying)
+            }
+        }
 
         if !preview.matches.isEmpty {
             SettingsDivider()
@@ -324,47 +353,6 @@ struct AnkiUpsertSheet: View {
         .fixedSize()
         .disabled(model.app.ankiDecks.isEmpty || isApplying)
         .help(model.app.ankiDecks.isEmpty ? "Anki hasn’t listed its decks. Is Anki running?" : "The deck the note goes to.")
-    }
-
-    @ViewBuilder
-    private func imageControls(hasMatches: Bool) -> some View {
-        HStack(spacing: 8) {
-            Button("Search", action: searchForImage)
-            Button("Choose…", action: chooseImage)
-            if attachment != nil || previewImagePath != nil {
-                Button("Remove", action: removeImage)
-            }
-        }
-        .disabled(isApplying)
-        if let name = attachment?.name ?? previewImagePath.map({ URL(fileURLWithPath: $0).lastPathComponent }) {
-            SettingsNote(name)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help(name)
-            if hasMatches {
-                SettingsToggle(
-                    title: "Replace the image on existing notes",
-                    isOn: Binding(
-                        get: { imageAction == .replaceWithSelected },
-                        set: { imageAction = $0 ? .replaceWithSelected : .keepExisting }
-                    )
-                )
-                .disabled(createNew || isApplying)
-            }
-        }
-        switch imageNotice {
-        case .waiting:
-            SettingsNote("Waiting for an image in Downloads…")
-        case .checking:
-            SettingsNote("Checking the image…")
-        case let .error(message):
-            Label(message, systemImage: "exclamationmark.triangle")
-                .font(.subheadline)
-                .fixedSize(horizontal: false, vertical: true)
-                .foregroundStyle(.secondary)
-        case nil:
-            SettingsNote("Paste a copied image with ⌘V.")
-        }
     }
 
     @ViewBuilder
@@ -503,14 +491,16 @@ struct AnkiUpsertSheet: View {
         case .preparing:
             return ("Add", false, {})
         case .ready:
+            if checkBeforeRetry { return ("Check Anki", !isApplying, { prepare() }) }
             if fieldWarning != nil { return ("Open Settings…", true, openSettings) }
             return (createNew ? "Add" : "Update", canApply, { Task { await apply() } })
         }
     }
 
     private var canApply: Bool {
-        guard phase == .ready, !isApplying, model.upsertPreview != nil else { return false }
-        if case .checking = imageNotice { return false }
+        guard phase == .ready, !isApplying, editor?.canConfirm != false,
+              model.upsertPreview != nil else { return false }
+        guard !checkBeforeRetry else { return false }
         if createNew {
             return !translations.selection.isEmpty || !definitions.selection.isEmpty || !examples.selection.isEmpty
         }
@@ -526,6 +516,10 @@ struct AnkiUpsertSheet: View {
         preparation = token
         let source = currentSource
         if draftSource?.isSameLookup(as: source) != true { resetDraft() }
+        if !model.state.loading, editor == nil {
+            editor = model.makeEditor()
+            editor?.open()
+        }
         draftSource = source
         model.ankiNoteSource = source
         phase = .preparing
@@ -567,7 +561,8 @@ struct AnkiUpsertSheet: View {
         translations.load(preview.values.translations)
         definitions.load(preview.values.definitionsEn)
         examples.load(preview.values.examplesEn)
-        if attachment == nil { previewImagePath = preview.values.imagePath }
+        checkBeforeRetry = false
+        imageAction = .keepExisting
         createNew = preview.matches.isEmpty
         targetNoteIds = preview.matches.first.map { [$0.noteId] } ?? []
         phase = .ready
@@ -576,7 +571,7 @@ struct AnkiUpsertSheet: View {
             word: draftSource?.text ?? "",
             setDraft: { value, image in
                 translations.add(value)
-                pasteImage(image)
+                attachment = try? AnkiImageAttachment(data: image).stageForUpload()
             },
             selection: { translations.selection },
             image: { attachment?.file },
@@ -589,7 +584,11 @@ struct AnkiUpsertSheet: View {
     }
 
     private func resetDraft() {
-        removeImage()
+        editor?.close()
+        editor = nil
+        imageAction = .keepExisting
+        reverse = false
+        checkBeforeRetry = false
         draftSource = nil
         translations = AnkiDraftValues()
         definitions = AnkiDraftValues()
@@ -601,95 +600,11 @@ struct AnkiUpsertSheet: View {
         focusedInput = nil
     }
 
-    private func searchForImage() {
-        let word = draftSource?.text ?? ""
-        startImageTask(checking: false) {
-            try await AnkiImageSearch.start(word: word, waiting: {
-                imageNotice = .waiting
-            }, rejected: { failure in
-                imageNotice = .error(failure.localizedDescription)
-            })
-        }
-    }
-
-    private func pasteImage(_ data: Data?) {
-        guard let data else {
-            stopImageTask()
-            imageNotice = .error("The clipboard doesn’t contain a supported image. Copy the image itself or choose a file.")
-            return
-        }
-        startImageTask {
-            try await Task.detached(priority: .utility) { try AnkiImageAttachment(data: data) }.value
-        }
-    }
-
-    private func startImageTask(checking: Bool = true,
-                                _ work: @escaping @MainActor () async throws -> AnkiImageAttachment) {
-        stopImageTask()
-        imageNotice = checking ? .checking : nil
-        imageTask = Task {
-            do {
-                let image = try await work()
-                try Task.checkCancellation()
-                let staged = try await Task.detached(priority: .utility) { try image.stageForUpload() }.value
-                try Task.checkCancellation()
-                attachment = staged
-                previewImagePath = nil
-                imageAction = .replaceWithSelected
-                imageNotice = nil
-            } catch {
-                guard !Task.isCancelled else { return }
-                imageNotice = .error(error.localizedDescription)
-            }
-            imageTask = nil
-        }
-    }
-
-    private func stopImageTask() {
-        imageTask?.cancel()
-        imageTask = nil
-        switch imageNotice {
-        case .waiting, .checking: imageNotice = nil
-        case .error, nil: break
-        }
-    }
-
-    private func removeImage() {
-        stopImageTask()
-        attachment = nil
-        previewImagePath = nil
-        imageAction = .keepExisting
-        imageNotice = nil
-    }
-
-    private func chooseImage() {
-        stopImageTask()
-        let token = preparation
-        let dialog = NSOpenPanel()
-        dialog.allowsMultipleSelection = false
-        dialog.canChooseDirectories = false
-        dialog.allowedContentTypes = AnkiImageAttachment.formats
-        dialog.prompt = "Choose"
-        let pick = { (response: NSApplication.ModalResponse) in
-            guard token == preparation, response == .OK, let url = dialog.url else { return }
-            startImageTask {
-                try await Task.detached(priority: .utility) { try AnkiImageAttachment(file: url) }.value
-            }
-        }
-        // A sheet on this window, as file dialogs are when a window asks for them.
-        if let window = NSApp.keyWindow {
-            dialog.beginSheetModal(for: window, completionHandler: pick)
-        } else {
-            pick(dialog.runModal())
-        }
-    }
-
     private func apply() async {
         guard canApply else { return }
         isApplying = true
         applyFailure = nil
         defer { isApplying = false }
-        stopImageTask()
         let token = preparation
         var decision = UpsertDecision(
             createNew: createNew,
@@ -706,22 +621,32 @@ struct AnkiUpsertSheet: View {
 
         var staged: AnkiStagedImage?
         defer { withExtendedLifetime(staged) {} }
-        if decision.createNew || decision.imageAction == .replaceWithSelected {
-            do {
-                if let attachment {
-                    staged = attachment
-                } else if let previewImagePath {
-                    staged = try await Task.detached(priority: .utility) {
-                        try AnkiImageAttachment(file: URL(fileURLWithPath: previewImagePath)).stageForUpload()
-                    }.value
+        editor?.applying = true
+        defer { editor?.applying = false }
+        do {
+            if let editor {
+                let record = try await editor.save()
+                if draftNoteType == "Translator Memory" {
+                    decision.memoryHint = record.scene.hint
+                    decision.memoryReverse = reverse
                 }
-                decision.imagePath = staged?.file.path
-            } catch {
-                if token == preparation { imageNotice = .error(error.localizedDescription) }
-                return
+                if let data = record.render, decision.createNew || decision.imageAction == .replaceWithSelected {
+                    staged = try await Task.detached(priority: .userInitiated) {
+                        try AnkiImageAttachment(data: data).stageForUpload()
+                    }.value
+                    decision.imageCredit = record.scene.credits
+                }
             }
+            #if ANKI_DELAYED_RESPONSE_PROBE
+            if let attachment { staged = attachment }
+            #endif
+            decision.imagePath = staged?.file.path
+        } catch {
+            if token == preparation { applyFailure = error.localizedDescription }
+            return
         }
         guard token == preparation else { return }
+        checkBeforeRetry = true
         let success = await model.applyUpsert(decision)
         guard token == preparation else { return }
         if success {

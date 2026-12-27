@@ -138,22 +138,24 @@ public struct AnkiNoteSource: Equatable, Sendable {
     /// The looked-up text, as the Word row shows it.
     public var text: String
     public var requestId: Int
+    public var encounter: UUID?
     /// How many times the backend session has been closed so far.
     public var closedSessions: Int
     /// The lookup had its final result. A note prepared from a partial one is prepared
     /// again when the final one arrives.
     public var finished: Bool
 
-    public init(text: String, requestId: Int, closedSessions: Int, finished: Bool = true) {
+    public init(text: String, requestId: Int, closedSessions: Int, finished: Bool = true, encounter: UUID? = nil) {
         self.text = text
         self.requestId = requestId
         self.closedSessions = closedSessions
         self.finished = finished
+        self.encounter = encounter
     }
 
     /// The same lookup, whether or not it has finished since.
     public func isSameLookup(as other: AnkiNoteSource) -> Bool {
-        text == other.text && requestId == other.requestId
+        text == other.text && requestId == other.requestId && encounter == other.encounter
     }
 }
 

@@ -21,6 +21,10 @@ public enum IPCMethod {
     public static let ankiCreateModel = "anki.create_model"
     public static let ankiPrepareUpsert = "anki.prepare_upsert"
     public static let ankiApplyUpsert = "anki.apply_upsert"
+    public static let ankiCreateMemoryModel = "anki.create_memory_model"
+    public static let associationsSuggest = "associations.suggest"
+    public static let associationsImages = "associations.images"
+    public static let associationsMedia = "associations.media"
     public static let enginesRefresh = "engines.refresh"
     public static let dbDownload = "db.download"
     public static let dbCancel = "db.cancel"
@@ -210,6 +214,7 @@ public struct ViewState: Codable, Equatable, Hashable, Sendable {
     public var loading: Bool
     public var canAddAnki: Bool
     public var entryId: Int?
+    public var encounterId: UUID?
     public var apple: AppleLexical?
 
     public init(
@@ -224,6 +229,7 @@ public struct ViewState: Codable, Equatable, Hashable, Sendable {
         loading: Bool = false,
         canAddAnki: Bool = false,
         entryId: Int? = nil,
+        encounterId: UUID? = nil,
         apple: AppleLexical? = nil
     ) {
         self.original = original
@@ -237,6 +243,7 @@ public struct ViewState: Codable, Equatable, Hashable, Sendable {
         self.loading = loading
         self.canAddAnki = canAddAnki
         self.entryId = entryId
+        self.encounterId = encounterId
         self.apple = apple
     }
 
@@ -253,6 +260,7 @@ public struct ViewState: Codable, Equatable, Hashable, Sendable {
         loading = c.value(Bool.self, .loading, default: false)
         canAddAnki = c.value(Bool.self, .canAddAnki, default: false)
         entryId = c.optional(Int.self, .entryId)
+        encounterId = c.optional(UUID.self, .encounterId)
         apple = c.optional(AppleLexical.self, .apple)
     }
 
@@ -657,6 +665,9 @@ public struct UpsertDecision: Codable, Equatable, Sendable {
     public var selectedDefinitionsEn: [String]
     public var selectedExamplesEn: [String]
     public var imagePath: String?
+    public var imageCredit: String?
+    public var memoryHint: String?
+    public var memoryReverse: Bool?
 
     public init(
         createNew: Bool,

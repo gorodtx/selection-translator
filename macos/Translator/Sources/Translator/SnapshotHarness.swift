@@ -132,6 +132,11 @@ final class SnapshotRunner {
                 if scenes.contains("settings") { await settingsScene(appearance: name) }
                 if scenes.contains("window") { await settingsReopenScene(appearance: name) }
                 if scenes.contains("history") { await historyScene(appearance: name) }
+                #if DEBUG
+                if scenes.contains("memory"), let delegate {
+                    await MemoryProbe.run(app: delegate.model, output: output, appearance: name)
+                }
+                #endif
                 if scenes.contains("anki") { await ankiScene(appearance: name) }
                 if scenes.contains("probes") { await popupProbes() }
             }

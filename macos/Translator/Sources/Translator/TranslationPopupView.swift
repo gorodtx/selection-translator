@@ -125,6 +125,14 @@ struct TranslationPopupView: View {
                         .textSelection(.enabled)
                 }
                 Spacer(minLength: 0)
+                if state.hasTranslation && !state.loading {
+                    Button { model.openMemory?() } label: {
+                        Image(systemName: "photo.on.rectangle.angled")
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("Create Association")
+                    .help("Create Association")
+                }
                 if state.loading {
                     ProgressView()
                         .controlSize(.small)

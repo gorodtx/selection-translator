@@ -1,0 +1,16 @@
+Словарный индекс Translator Memory (oewn.lex)
+
+Источник — Open English Wordnet 2025, Open English Wordnet Community,
+на основе Princeton WordNet. Авторы и исходные данные:
+https://en-word.net/
+https://github.com/globalwordnet/english-wordnet
+https://en-word.net/static/english-wordnet-2025.xml.gz
+
+Лицензия данных — Creative Commons Attribution 4.0 International.
+https://creativecommons.org/licenses/by/4.0/
+https://creativecommons.org/licenses/by/4.0/legalcode
+
+Изменения — отобраны формы, произношения, значения и связи. Данные
+нормализованы и разбиты на сжатые блоки для локального поиска.
+Сборка описана в scripts/build_memory_lexicon.py.
+Лицензия MIT исходного кода Translator на эти данные не распространяется.

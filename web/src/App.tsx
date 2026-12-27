@@ -9,11 +9,18 @@ import { LiquidGlassCard } from '@/components/ui/liquid-weather-glass';
 import { TranslationPopup } from '@/components/translation-popup';
 import { translate, type Translation } from '@/lib/api';
 import { detectPlatform, linuxDownload, macDownload, repository } from '@/lib/platform';
+import { MemoryDialog } from '@/components/memory-dialog';
+import { MemoryGuide } from '@/components/memory-guide';
+import type { Card } from '@/lib/scene';
+import { LocalPlaces } from '@/lib/places';
 
-const initialText = 'It’s all Greek to me, but I’ll cross that bridge when I come to it.';
-interface HistoryEntry { query: string; result: Translation; }
+// The exercise has its own word and definition, not an API translation
+// or an entry in the user's translation history.
+const lesson = { original: 'pillow', translation: 'подушка', lexical: null };
+const initialText = 'I read a book on the train every morning on my way to work.';
+interface HistoryEntry { id: number; query: string; result: Translation; card?: Card }
 
-export default function App() {
+export default function App({ landing }: { landing: boolean }) {
   const [text, setText] = useState(initialText);
   const [selected, setSelected] = useState('');
   const [editing, setEditing] = useState(false);
@@ -23,17 +30,32 @@ export default function App() {
   const [error, setError] = useState('');
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [entryId, setEntryId] = useState<number>();
+  const [memoryOpen, setMemoryOpen] = useState(false);
+  const [lessonOpen, setLessonOpen] = useState(false);
+  const [lessonCard, setLessonCard] = useState<Card>();
+  const [places] = useState(() => new LocalPlaces());
+  const current = history.find(entry => entry.id === entryId);
+  const Content = landing ? 'section' : 'main';
+  const Heading = landing ? 'h2' : 'h1';
   const [dark, setDark] = useState(matchMedia('(prefers-color-scheme: dark)').matches);
   const sceneRef = useRef<HTMLDivElement>(null);
   const abortRef = useRef<AbortController | null>(null);
   const generation = useRef(0);
   const translateRef = useRef<HTMLButtonElement>(null);
+  const historyTrigger = useRef<HTMLButtonElement | null>(null);
+  const targetText = selected || text.trim();
   const platform = detectPlatform(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
   const download = platform === 'linux' ? linuxDownload : macDownload;
 
   const closePopup = () => {
+    setMemoryOpen(false);
     generation.current++; abortRef.current?.abort(); setQuery(''); setLoading(false); setResult(null); setError('');
-    translateRef.current?.focus({ preventScroll: true });
+    requestAnimationFrame(() => translateRef.current?.focus({ preventScroll: true }));
+  };
+  const closeHistory = () => {
+    setHistoryOpen(false);
+    if (!query) historyTrigger.current?.focus({ preventScroll: true });
   };
   useEffect(() => {
     const onSelection = () => {
@@ -46,48 +68,89 @@ export default function App() {
     document.addEventListener('selectionchange', onSelection); theme.addEventListener('change', onTheme);
     return () => { document.removeEventListener('selectionchange', onSelection); theme.removeEventListener('change', onTheme); abortRef.current?.abort(); };
   }, []);
-  useEffect(() => { setSelected(''); window.getSelection()?.removeAllRanges(); generation.current++; abortRef.current?.abort(); setQuery(''); setLoading(false); }, [text]);
+  useEffect(() => { setSelected(''); window.getSelection()?.removeAllRanges(); generation.current++; abortRef.current?.abort(); setQuery(''); setLoading(false); setMemoryOpen(false); }, [text]);
 
   const lookup = async (value: string) => {
     if (!value.trim()) return;
     abortRef.current?.abort(); const controller = new AbortController(); abortRef.current = controller;
     const deadline = setTimeout(() => controller.abort('deadline'), 12_000);
-    const id = ++generation.current; setQuery(value); setLoading(true); setResult(null); setError('');
+    const id = ++generation.current; setQuery(value); setLoading(true); setResult(null); setError(''); setMemoryOpen(false);
     try {
       const translated = await translate(value, controller.signal);
       if (id !== generation.current) return;
-      setResult(translated); setHistory(entries => [{ query: value, result: translated }, ...entries.filter(entry => entry.query !== value)].slice(0, 12));
+      setResult(translated);
+      setEntryId(id);
+      setHistory(entries => [{ id, query: value, result: translated }, ...entries].slice(0, 12));
     } catch (caught) {
       if (id === generation.current && controller.signal.reason === 'deadline') setError('Переводчик не ответил вовремя. Попробуйте ещё раз.');
       if (id === generation.current && !controller.signal.aborted) setError(caught instanceof Error ? caught.message : 'Перевод недоступен. Попробуйте ещё раз.');
     } finally { clearTimeout(deadline); if (id === generation.current) setLoading(false); }
   };
 
+  function updateCard(card?: Card) {
+    setHistory(entries => entries.map(entry => entry.id === entryId ? { ...entry, card } : entry));
+  }
   return <>
-    <a className="skip-link" href="#main">К демо</a>
+    {!landing && <a className="skip-link" href="#main">К демо</a>}
     <Cloudscape colorBottom={dark ? '#203346' : '#87ceeb'} colorMid={dark ? '#3c4b5c' : '#f8f8f8'} colorTop={dark ? '#7f8994' : '#ffffff'}>
-      <MacOSMenuBar download={download} onHistory={() => setHistoryOpen(value => !value)} />
-      <main id="main" tabIndex={-1}>
+      <MacOSMenuBar embedded={landing} download={download} onHistory={trigger => {
+        historyTrigger.current = trigger;
+        setHistoryOpen(value => !value);
+      }} />
+      <Content id={landing ? 'interactive' : 'main'} aria-label="Демо Translator" tabIndex={-1} onKeyDown={event => {
+        if (event.key !== 'Escape' || event.nativeEvent.isComposing || event.repeat) return;
+        if (historyOpen) closeHistory();
+        else if (query) closePopup();
+      }}>
         <div ref={sceneRef} className="demo-scene" data-long={Array.from(text).length > 85} onPointerDown={event => {
           if (query && event.target instanceof Element && !event.target.closest('.popup-slot')) {
             generation.current++; abortRef.current?.abort(); setQuery(''); setLoading(false); setResult(null); setError('');
           }
         }}>
           <SpinningText onTap={() => setSelected(text.trim())}>{text}</SpinningText>
-          {!query && !historyOpen && <div className="hero-center"><img src="./assets/icon.png" width="64" height="64" alt="" /><h1>Translator</h1><p>Английский → русский.<br />Выделите текст. Нажмите «Перевести».</p></div>}
-          {query && !historyOpen && <TranslationPopup key={query} query={query} result={result} loading={loading} error={error} onClose={closePopup} onRefresh={() => void lookup(query)} />}
-          {historyOpen && <div className="popup-slot"><LiquidGlassCard className="history-popup" role="region" aria-labelledby="history-title"><div className="popup-header"><h2 id="history-title">История</h2><Button variant="ghost" size="icon" onClick={() => setHistoryOpen(false)} aria-label="Закрыть историю"><X aria-hidden="true" /></Button></div><div className="history-body">{history.length === 0 ? <p>Здесь появятся ваши переводы.</p> : history.map(entry => <button key={entry.query} className="history-entry" onClick={() => { generation.current++; abortRef.current?.abort(); setQuery(entry.query); setResult(entry.result); setLoading(false); setError(''); setHistoryOpen(false); }}><strong>{entry.query}</strong><span>{entry.result.translation}</span></button>)}</div></LiquidGlassCard></div>}
+          {!query && !historyOpen && <div className="hero-center"><img src="./assets/icon.png" width="64" height="64" alt="" /><Heading>Translator</Heading><p>Английский → русский.<br />Нажмите «Перевести» или выделите часть фразы.</p></div>}
+          {query && !historyOpen && <TranslationPopup key={query} query={query} result={result} loading={loading} error={error}
+            onClose={closePopup} onRefresh={() => void lookup(query)} saved={Boolean(current?.card)} onMemory={() => setMemoryOpen(true)} />}
+          {historyOpen && <div className="popup-slot">
+            <LiquidGlassCard className="history-popup" role="region" aria-labelledby="history-title">
+              <div className="popup-header"><h2 id="history-title">История</h2>
+                <Button variant="ghost" size="icon" autoFocus onClick={closeHistory} aria-label="Закрыть историю"><X aria-hidden="true" /></Button>
+              </div>
+              <div className="history-body">
+                {history.length === 0 ? <p>Здесь появятся ваши переводы.</p> : history.map(entry =>
+                  <button key={entry.id} className="history-entry" onClick={() => {
+                    generation.current++;
+                    abortRef.current?.abort();
+                    setEntryId(entry.id);
+                    setQuery(entry.query);
+                    setResult(entry.result);
+                    setLoading(false);
+                    setError('');
+                    setHistoryOpen(false);
+                  }}>
+                    <strong>{entry.query}</strong><span>{entry.result.translation}</span>
+                    {entry.card && <span>Ассоциация · {entry.card.meaning}</span>}
+                  </button>
+                )}
+              </div>
+            </LiquidGlassCard>
+          </div>}
         </div>
         <div className="demo-controls">
-          <Button ref={translateRef} disabled={!selected || loading} onPointerDown={event => { if (event.pointerType === 'mouse') event.preventDefault(); }} onClick={() => { setHistoryOpen(false); void lookup(selected); }}>Перевести <ArrowLeft aria-hidden="true" data-icon="inline-end" /></Button>
+          <Button ref={translateRef} disabled={!targetText || loading} onPointerDown={event => { if (event.pointerType === 'mouse') event.preventDefault(); }} onClick={() => { setHistoryOpen(false); setEditing(false); void lookup(targetText); }}>Перевести <ArrowLeft aria-hidden="true" data-icon="inline-end" /></Button>
           <Button variant="outline" onClick={() => setEditing(value => !value)} aria-expanded={editing} aria-controls="text-editor">{editing ? <Check aria-hidden="true" data-icon="inline-start" /> : <Pencil aria-hidden="true" data-icon="inline-start" />}{editing ? 'Готово' : 'Свой текст'}</Button>
         </div>
-        <p className="selection-hint" aria-live="polite">{selected ? `Выбрано: ${selected}` : 'На компьютере — зажмите и потяните. На телефоне — тап по фразе.'}</p>
+        <p className="selection-hint" aria-live="polite">{selected ? `Выбрано: ${selected}` : targetText ? 'Без выделения переведём всю фразу.' : 'Введите фразу в поле «Свой текст».'}</p>
         {editing && <div id="text-editor" className="text-editor"><label htmlFor="english-text">Ваша фраза на английском</label><textarea id="english-text" value={text} maxLength={200} rows={3} onChange={event => setText(event.target.value)} autoFocus spellCheck={false} /><span>{Array.from(text).length} / 200</span></div>}
-        <section className="download-section" aria-label="Скачать приложение"><Button asChild variant="outline"><a href={download}><ArrowDown aria-hidden="true" data-icon="inline-start" />{platform === 'linux' ? 'GNOME / Arch Linux' : platform === 'mac' ? 'Скачать для Mac' : 'Версия для Mac'}</a></Button><p>{platform === 'linux' ? 'GNOME · Arch Linux' : 'Apple Silicon · macOS 26+'}</p><div className="other-platforms"><a href={macDownload}>macOS</a><span aria-hidden="true">·</span><a href={linuxDownload}>GNOME / Arch Linux</a></div></section>
+        {memoryOpen && current && <MemoryDialog key={current.id} places={places} result={current.result} saved={current.card}
+          onSave={updateCard} onReset={() => updateCard()} onClose={() => setMemoryOpen(false)} />}
+        {lessonOpen && <MemoryDialog places={places} result={lesson} saved={lessonCard} lesson
+          onSave={setLessonCard} onReset={() => setLessonCard(undefined)} onClose={() => setLessonOpen(false)} />}
+        <MemoryGuide onPractice={() => setLessonOpen(true)} />
+        {!landing && <section className="download-section" aria-label="Скачать приложение"><Button asChild variant="outline"><a href={download}><ArrowDown aria-hidden="true" data-icon="inline-start" />{platform === 'linux' ? 'GNOME / Arch Linux' : platform === 'mac' ? 'Скачать для Mac' : 'Версия для Mac'}</a></Button><p>{platform === 'linux' ? 'GNOME · Arch Linux' : 'Apple Silicon · macOS 26+'}</p><div className="other-platforms"><a href={macDownload}>macOS</a><span aria-hidden="true">·</span><a href={linuxDownload}>GNOME / Arch Linux</a></div></section>}
         <FAQs />
-      </main>
-      <footer><a href={`${repository}/issues`}>Обратная связь ↗</a><a href={`${repository}/blob/main/LICENSE`}>MIT</a><span>Translator · 2026</span></footer>
+      </Content>
+      {!landing && <footer><a href={`${repository}/issues`}>Обратная связь ↗</a><a href={`${repository}/blob/main/LICENSE`}>MIT</a><span>Translator · 2026</span></footer>}
     </Cloudscape>
   </>;
 }

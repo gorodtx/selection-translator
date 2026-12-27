@@ -8,6 +8,7 @@ import TranslatorCore
 @MainActor
 @Observable
 final class AppModel {
+    let memory = MemoryLibrary()
     // Connection
     var connection: IPCClient.ConnectionState = .idle
     var ping: PingInfo?
@@ -478,6 +479,17 @@ final class AppModel {
 
     /// Nil when the request itself failed; that failure is already recorded for the Anki
     /// pane.
+    func createMemoryModel() async -> Bool {
+        do {
+            try await client.send(IPCMethod.ankiCreateMemoryModel)
+            await loadNoteTypes()
+            return true
+        } catch {
+            show(banner: message(for: error), level: .error)
+            return false
+        }
+    }
+
     private func runAction(_ method: String, params: [String: Any] = [:]) async -> ActionResult? {
         do {
             let result = try await client.send(method, params: params, as: ActionResult.self)

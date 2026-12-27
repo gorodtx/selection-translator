@@ -87,6 +87,7 @@ private struct MenuBarContent: View {
         translateItem
         // A verb, and no ellipsis: it opens a list and asks nothing.
         Button("Show History") { delegate.showHistory() }
+        Button("Memory Palace") { delegate.showMemoryPalace() }
         Divider()
         // An accessory app never shows its app menu, so About has to live here.
         Button("About Translator") { delegate.showAbout() }
@@ -192,6 +193,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)   // menu-bar app: no Dock icon
+        if let file = NSApp.mainMenu?.items.first(where: { $0.submenu?.items.contains(where: {
+            $0.action == #selector(NSWindow.performClose(_:))
+        }) == true })?.submenu {
+            let camera = NSMenuItem(title: "Import from iPhone or iPad", action: nil, keyEquivalent: "")
+            camera.identifier = NSMenuItem.importFromDeviceIdentifier
+            file.addItem(camera)
+        }
         observeScreenCaptureWorkspace()
         BackendBootstrap.shared.onFailure = { [weak self] message in
             self?.model.backendFailure = message
@@ -560,6 +568,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
         translationPanels[id] = panel
+        lookup.openMemory = { [weak self, weak lookup] in
+            guard let self, let lookup else { return }
+            self.showMemory(lookup.makeEditor(), state: lookup.state)
+        }
         translationOrder.append(id)
         panel.show(
             width: width, at: position,
@@ -643,7 +655,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             view: HistoryView(
                 model: model,
                 onOpen: { [weak self] entryId in self?.showHistoryEntry(entryId) },
-                scrollToTop: { [weak self] in self?.scrollHistoryToTop() }
+                scrollToTop: { [weak self] in self?.scrollHistoryToTop() },
+                openScene: { [weak self] id in
+                    guard let self else { return }
+                    Task {
+                        do {
+                            let record = try await self.model.memory.archive.scene(id: id)
+                            self.showMemory(MemoryEditorModel(encounter: record.encounter, library: self.model.memory,
+                                                              location: MemoryLocation(), restored: record), state: ViewState())
+                        } catch { self.model.memory.problem = error.localizedDescription }
+                    }
+                }
             )
         )
         // While it is on screen the list follows new lookups (see `AppModel.lookupSettled`).
@@ -738,6 +760,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         },
         applyCaptureHotKey: { [weak self] in self?.applyCaptureHotKey() }
     )
+
+    func showMemoryPalace() {
+        present(id: "memory-palace", title: "Memory Palace", size: CGSize(width: 720, height: 590),
+                view: MemoryPalace(library: model.memory) { [weak self] record in
+                    guard let self else { return }
+                    let editor = MemoryEditorModel(encounter: record.encounter, library: self.model.memory,
+                                                   location: MemoryLocation(), restored: record)
+                    self.showMemory(editor, state: ViewState())
+                })
+    }
+
+    private func showMemory(_ editor: MemoryEditorModel, state: ViewState) {
+        var chrome = WindowChrome.document()
+        chrome.makeWindow = { rect, mask in
+            MemoryEditorWindow(contentRect: rect, styleMask: mask, backing: .buffered, defer: false)
+        }
+        present(id: "memory-\(editor.encounter.id)", title: "Create Association", size: CGSize(width: 550, height: 730),
+                chrome: chrome,
+                view: MemoryWindow(editor: editor, lexical: state.apple, definitions: state.definitionsItems))
+    }
 
     private func ankiWindowID(for id: Int) -> String { "anki-\(id)" }
 

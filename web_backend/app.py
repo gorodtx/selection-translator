@@ -2,10 +2,9 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import asdict, dataclass
 from contextlib import asynccontextmanager
-from collections.abc import AsyncIterator
 import os
 import mimetypes
 from pathlib import Path
@@ -36,6 +35,7 @@ from translate_logic.infrastructure.language_base.locations import (
     default_offline_base_dir,
 )
 
+from web_backend.associations import AssociationEngine, AssociationRoutes
 from web_backend.offline import ModelBusyError, OfflineTranslator
 
 MAX_TEXT_CHARS = 200
@@ -158,6 +158,7 @@ def create_app(
     static_dir: Path | None = None,
     engine: Engine | None = None,
     model_dir: Path | None = None,
+    association_engine: AssociationEngine | None = None,
 ) -> FastAPI:
     db_root = db_dir or default_offline_base_dir()
     language_base = MultiLanguageBaseProvider(
@@ -185,35 +186,7 @@ def create_app(
     )
 
     @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        try:
-            yield
-        finally:
-            offline.close()
-
-    app = FastAPI(
-        title="Translator browser demo",
-        docs_url=None,
-        redoc_url=None,
-        lifespan=lifespan,
-    )
-    app.add_middleware(BodyLimitMiddleware)
-
-    @app.get("/api/health")
-    async def health() -> dict[str, str]:
-        return {"status": "ok", "service": "translator", "engine": "shared-pipeline"}
-
-    @app.get("/api/capabilities")
-    async def capabilities() -> Capabilities:
-        return Capabilities(
-            primary_db=(db_root / "primary.sqlite3").is_file(),
-            fallback_db=(db_root / "fallback.sqlite3").is_file(),
-            definitions_db=(db_root / "definitions_pack.sqlite3").is_file(),
-            local_translation=offline.available,
-        )
-
-    @app.post("/api/translate")
-    async def translate(request: TranslateRequest) -> TranslateResponse:
+    async def request_slot() -> AsyncIterator[None]:
         now = time.monotonic()
         while recent_requests and now - recent_requests[0] >= 60:
             recent_requests.popleft()
@@ -232,8 +205,48 @@ def create_app(
         recent_requests.append(now)
         budget.active += 1
         try:
-            source = "shared-pipeline"
             async with asyncio.timeout(REQUEST_TIMEOUT):
+                yield
+        finally:
+            budget.active -= 1
+
+    associations = AssociationRoutes(request_slot, association_engine)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            offline.close()
+            await associations.close()
+
+    app = FastAPI(
+        title="Translator browser demo",
+        docs_url=None,
+        redoc_url=None,
+        lifespan=lifespan,
+    )
+    app.add_middleware(BodyLimitMiddleware)
+    app.include_router(associations.router)
+
+    @app.get("/api/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok", "service": "translator", "engine": "shared-pipeline"}
+
+    @app.get("/api/capabilities")
+    async def capabilities() -> Capabilities:
+        return Capabilities(
+            primary_db=(db_root / "primary.sqlite3").is_file(),
+            fallback_db=(db_root / "fallback.sqlite3").is_file(),
+            definitions_db=(db_root / "definitions_pack.sqlite3").is_file(),
+            local_translation=offline.available,
+        )
+
+    @app.post("/api/translate")
+    async def translate(request: TranslateRequest) -> TranslateResponse:
+        try:
+            source = "shared-pipeline"
+            async with request_slot():
                 try:
                     result = await run_engine(request.text)
                 except FetchError:
@@ -282,8 +295,6 @@ def create_app(
             raise HTTPException(
                 502, "Источник перевода временно недоступен. Попробуйте позже."
             ) from exc
-        finally:
-            budget.active -= 1
 
     dist = static_dir or Path(__file__).resolve().parents[1] / "web" / "dist"
     if dist.is_dir():

@@ -160,7 +160,7 @@ find "${RESOURCES}/python/lib" -maxdepth 1 -type f -name 'libtcl*' -delete
 find "${RESOURCES}/python/lib" -maxdepth 1 -type f -name 'libtk*' -delete
 
 log "byte-compiling backend"
-uv run --no-project --python "${BUNDLED_PY}" python -m compileall -q -j 0 \
+uv run --no-project --python "${BUNDLED_PY}" python -m compileall -q -j 1 \
   -s "${RESOURCES}" -p /TranslatorResources "${RESOURCES}/app" "${RESOURCES}/site-packages" >/dev/null
 
 # --- Launch helpers -------------------------------------------------------------------------
@@ -202,6 +202,9 @@ cat > "${CONTENTS}/Info.plist" <<PLIST
   <key>NSHumanReadableCopyright</key><string>MIT License</string>
   <key>NSHighResolutionCapable</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Translator reads the selected text of the frontmost app to translate it.</string>
+  <key>NSLocationUsageDescription</key><string>Translator can suggest nearby places for a memory scene when you opt in.</string>
+  <key>NSLocationWhenInUseUsageDescription</key><string>Translator can suggest nearby places for a memory scene when you opt in.</string>
+  <key>NSCameraUsageDescription</key><string>Translator uses the camera only when you choose to take a photo for a memory scene.</string>
   <key>NSServices</key>
   <array>
     <dict>

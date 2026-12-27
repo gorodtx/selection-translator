@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 DEFAULT_MODEL_NAME = "Translator"
+MEMORY_MODEL_NAME = "Translator Memory"
 DEFAULT_MODEL_FIELDS = [
     "word",
     "translation",
@@ -8,6 +9,34 @@ DEFAULT_MODEL_FIELDS = [
     "definitions_en",
     "image",
 ]
+
+MEMORY_MODEL_FIELDS = [*DEFAULT_MODEL_FIELDS, "hint", "reverse"]
+MEMORY_FRONT = """
+<div class="mc-card mc-front">
+  <div class="mc-word">{{word}}</div>
+  {{#hint}}{{hint:hint}}{{/hint}}
+</div>
+""".strip()
+MEMORY_BACK = """
+<div class="mc-card mc-back">
+  <div class="mc-word">{{word}}</div>
+  <div class="mc-translation">{{translation}}</div>
+  {{#image}}<div class="mc-image">{{image}}</div>{{/image}}
+  {{#hint}}<div class="mc-block">{{hint}}</div>{{/hint}}
+  {{#definitions_en}}<div class="mc-block">{{definitions_en}}</div>{{/definitions_en}}
+  {{#example_en}}<div class="mc-block">{{example_en}}</div>{{/example_en}}
+</div>
+""".strip()
+MEMORY_REVERSE_FRONT = """
+{{#reverse}}
+<div class="mc-card mc-front">
+  <div class="mc-translation">{{translation}}</div>
+  {{#image}}<div class="mc-image">{{image}}</div>{{/image}}
+  {{#hint}}{{hint:hint}}{{/hint}}
+</div>
+{{/reverse}}
+""".strip()
+MEMORY_REVERSE_BACK = MEMORY_BACK
 
 DEFAULT_FRONT_TEMPLATE = """
 <div class="mc-card mc-front">
@@ -188,3 +217,31 @@ mark {
   margin-top: 0.22em;
 }
 """.strip()
+
+# Titles and source URLs often contain the answer. Keep them available on
+# both answer sides while hiding them from visual and assistive recall cues.
+MEMORY_MODEL_CSS = (
+    DEFAULT_MODEL_CSS
+    + """
+
+.mc-front .mc-credit { display: none; }
+.mc-back .mc-credit { color: var(--muted); padding: 10px 12px; }
+.mc-back .mc-credit a { color: #b7cde9; text-decoration: none; }
+.mc-back .mc-credit a:hover { text-decoration: underline; }
+.mc-card .mc-image { margin: 12px 0; border-radius: 10px; overflow: hidden; }
+.mc-front a.hint {
+  display: inline-block;
+  margin-top: 6px;
+  padding: 8px 15px;
+  border-radius: 20px;
+  background: #19293a;
+  color: #93c9ff;
+  text-decoration: none;
+  font-size: 17px;
+  font-weight: 550;
+  text-transform: capitalize;
+}
+.mc-front div.hint { color: #d3dae2; margin-top: 12px; }
+.mc-card a:focus-visible { outline: 2px solid #93c9ff; outline-offset: 3px; }
+"""
+)

@@ -5,6 +5,11 @@ from dataclasses import dataclass
 import json
 from typing import Final, TypeGuard
 import aiohttp
+from desktop_app.infrastructure.anki.templates import (
+    MEMORY_MODEL_NAME,
+    MEMORY_REVERSE_BACK,
+    MEMORY_REVERSE_FRONT,
+)
 
 ANKI_CONNECT_URL: Final[str] = "http://127.0.0.1:8765"
 ANKI_CONNECT_VERSION: Final[int] = 6
@@ -225,6 +230,10 @@ class AnkiClient:
         response = await self._request("storeMediaFile", payload)
         if response.error is not None:
             return AnkiUpdateResult(success=False, error=response.error)
+        if response.result != filename:
+            return AnkiUpdateResult(
+                success=False, error="Anki returned a different media filename."
+            )
         return AnkiUpdateResult(success=True, error=None)
 
     async def add_field(self, model: str, field_name: str) -> AnkiUpdateResult:
@@ -259,13 +268,20 @@ class AnkiClient:
         back: str,
         css: str,
     ) -> AnkiCreateModelResult:
+        templates = [{"Name": "Card 1", "Front": front, "Back": back}]
+        if model_name == MEMORY_MODEL_NAME:
+            templates.append(
+                {
+                    "Name": "Reverse recall",
+                    "Front": MEMORY_REVERSE_FRONT,
+                    "Back": MEMORY_REVERSE_BACK,
+                }
+            )
         payload: dict[str, object] = {
             "modelName": model_name,
             "inOrderFields": fields,
             "css": css,
-            "cardTemplates": [
-                {"Name": "Card 1", "Front": front, "Back": back},
-            ],
+            "cardTemplates": templates,
         }
         response = await self._request("createModel", payload)
         if response.error is not None:

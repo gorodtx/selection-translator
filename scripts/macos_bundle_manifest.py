@@ -134,6 +134,8 @@ def source_digest() -> str:
             "scripts/sign_macos_app.sh",
             "scripts/macos_bundle_manifest.py",
             "scripts/runtime-requirements.txt",
+            "translate_logic/oewn.lex",
+            "translate_logic/OEWN-LICENSE.txt",
             "scripts/db-bundle.lock.json",
         )
     )
@@ -158,6 +160,11 @@ def write_manifest(app: Path, expected_digest: str) -> None:
     with (contents / "Info.plist").open("rb") as handle:
         info = plistlib.load(handle)
     verify_bundle_artwork(app)
+    for name in ("oewn.lex", "OEWN-LICENSE.txt"):
+        source = ROOT / "translate_logic" / name
+        bundled = resources / "app" / "translate_logic" / name
+        if not bundled.is_file() or source.read_bytes() != bundled.read_bytes():
+            raise SystemExit(f"missing or stale association resource: {name}")
     dependencies = {
         distribution.metadata["Name"]: distribution.version
         for distribution in importlib.metadata.distributions(

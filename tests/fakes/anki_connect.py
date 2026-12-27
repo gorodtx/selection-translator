@@ -190,20 +190,20 @@ class _Handler(BaseHTTPRequestHandler):
                 if (note := state.notes.get(note_id)) is not None
             ]
         if action == "addNote":
-            note = _as_object(params.get("note"))
-            fields = _as_object(note.get("fields"))
+            payload = _as_object(params.get("note"))
+            fields = _as_object(payload.get("fields"))
             return state.add_note(
-                _as_str(note.get("deckName")),
-                _as_str(note.get("modelName")),
+                _as_str(payload.get("deckName")),
+                _as_str(payload.get("modelName")),
                 {name: _as_str(value) for name, value in fields.items()},
-                _as_object(note.get("options")),
+                _as_object(payload.get("options")),
             )
         if action == "updateNoteFields":
-            note = _as_object(params.get("note"))
-            target = state.notes.get(_as_int(note.get("id")))
+            payload = _as_object(params.get("note"))
+            target = state.notes.get(_as_int(payload.get("id")))
             if target is None:
                 raise KeyError("note not found")
-            for name, value in _as_object(note.get("fields")).items():
+            for name, value in _as_object(payload.get("fields")).items():
                 target.fields[name] = _as_str(value)
             return None
         if action == "storeMediaFile":
@@ -275,6 +275,7 @@ class FakeAnkiConnect:
     @property
     def url(self) -> str:
         host, port = self._server.server_address[:2]
+        assert isinstance(host, str) and isinstance(port, int)
         return f"http://{host}:{port}"
 
     def __enter__(self) -> "FakeAnkiConnect":

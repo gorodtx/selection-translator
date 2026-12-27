@@ -52,6 +52,10 @@ class Method(StrEnum):
     ANKI_CREATE_MODEL = "anki.create_model"
     ANKI_PREPARE_UPSERT = "anki.prepare_upsert"
     ANKI_APPLY_UPSERT = "anki.apply_upsert"
+    ANKI_CREATE_MEMORY_MODEL = "anki.create_memory_model"
+    ASSOCIATIONS_SUGGEST = "associations.suggest"
+    ASSOCIATIONS_IMAGES = "associations.images"
+    ASSOCIATIONS_MEDIA = "associations.media"
     ENGINES_REFRESH = "engines.refresh"
     DB_DOWNLOAD = "db.download"
     DB_CANCEL = "db.cancel"
@@ -230,6 +234,7 @@ def view_state_to_json(
     entry_id: int | None,
     lexical: LexicalInfo | None = None,
     translation_raw: str | None = None,
+    encounter_id: str | None = None,
 ) -> JsonObject:
     return {
         "original": state.original,
@@ -249,6 +254,7 @@ def view_state_to_json(
         "loading": state.loading,
         "can_add_anki": state.can_add_anki,
         "entry_id": entry_id,
+        "encounter_id": encounter_id,
         "apple": lexical_to_json(lexical),
     }
 
@@ -261,6 +267,7 @@ def translation_state_event(
     entry_id: int | None,
     lexical: LexicalInfo | None = None,
     translation_raw: str | None = None,
+    encounter_id: str | None = None,
 ) -> JsonObject:
     return {
         "request_id": request_id,
@@ -270,6 +277,7 @@ def translation_state_event(
             entry_id=entry_id,
             lexical=lexical,
             translation_raw=translation_raw,
+            encounter_id=encounter_id,
         ),
     }
 
@@ -411,6 +419,15 @@ def anki_decision_from_json(payload: JsonObject) -> AnkiUpsertDecision:
         raise ProtocolDecodeError(
             ErrorCode.INVALID_PARAMS, "'image_path' must be a string."
         )
+    credit = get_str(payload, "image_credit", required=False)
+    hint = get_str(payload, "memory_hint", required=False)
+    reverse = payload.get("memory_reverse", False)
+    if not isinstance(reverse, bool):
+        raise ProtocolDecodeError(
+            ErrorCode.INVALID_PARAMS, "'memory_reverse' must be a boolean."
+        )
+    if len(credit) > 16000 or len(hint) > 500:
+        raise ProtocolDecodeError(ErrorCode.INVALID_PARAMS, "Memory details too long.")
     return AnkiUpsertDecision(
         create_new=create_new,
         target_note_ids=_int_tuple(payload, "target_note_ids"),
@@ -422,6 +439,9 @@ def anki_decision_from_json(payload: JsonObject) -> AnkiUpsertDecision:
         selected_definitions_en=_str_tuple(payload, "selected_definitions_en"),
         selected_examples_en=_str_tuple(payload, "selected_examples_en"),
         image_path=image_path or None,
+        image_credit=credit,
+        memory_hint=hint,
+        memory_reverse=reverse,
     )
 
 

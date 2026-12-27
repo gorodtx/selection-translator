@@ -698,7 +698,13 @@ def test_shared_inflight_lookup_finishes_and_is_reused_from_real_result_cache(
                     cached_reply = protocol.as_json_object(
                         (await cached.call("translate", text="café"))["result"]
                     )
-                    assert cached_reply is not None and cached_reply["state"] == final
+                    assert cached_reply is not None
+                    cached_state = protocol.as_json_object(cached_reply["state"])
+                    assert cached_state is not None
+                    assert cached_state["encounter_id"] != final["encounter_id"]
+                    assert {
+                        k: v for k, v in cached_state.items() if k != "encounter_id"
+                    } == {k: v for k, v in final.items() if k != "encounter_id"}
                     assert _translate_events(cached) == [("final", "café")]
                     assert provider_calls.empty()
                     history = protocol.as_json_object(
@@ -760,6 +766,8 @@ def test_anki_apply_uses_each_prepared_origin_during_disconnect_or_timeout(
                 timeout = await first.receive(first_apply)
                 error = protocol.as_json_object(timeout["error"])
                 assert error is not None and error["code"] == "timeout"
+                retry = await first.call("anki.apply_upsert", decision=decision)
+                assert retry["ok"] is False
             await first.close()
             async with asyncio.timeout(2):
                 while server.client_count != 1:
