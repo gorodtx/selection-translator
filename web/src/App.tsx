@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowLeft, Check, Pencil, X } from 'lucide-react';
 import Cloudscape from '@/components/ui/cloudscape';
 import { SpinningText } from '@/components/ui/spinning-text';
@@ -47,6 +47,15 @@ export default function App({ landing }: { landing: boolean }) {
   const targetText = selected || text.trim();
   const platform = detectPlatform(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
   const download = platform === 'linux' ? linuxDownload : macDownload;
+
+  useLayoutEffect(() => {
+    // On a direct link the browser can look for the fragment before React
+    // mounts the exercise. Leave restored scroll positions alone.
+    const id = window.location.hash.slice(1);
+    if (!window.scrollY && (id === 'remember' || (landing && id === 'interactive'))) {
+      document.getElementById(id)?.scrollIntoView({ block: 'start' });
+    }
+  }, [landing]);
 
   const closePopup = () => {
     setMemoryOpen(false);
@@ -147,7 +156,19 @@ export default function App({ landing }: { landing: boolean }) {
         {lessonOpen && <MemoryDialog places={places} result={lesson} saved={lessonCard} lesson
           onSave={setLessonCard} onReset={() => setLessonCard(undefined)} onClose={() => setLessonOpen(false)} />}
         <MemoryGuide onPractice={() => setLessonOpen(true)} />
-        {!landing && <section className="download-section" aria-label="Скачать приложение"><Button asChild variant="outline"><a href={download}><ArrowDown aria-hidden="true" data-icon="inline-start" />{platform === 'linux' ? 'GNOME / Arch Linux' : platform === 'mac' ? 'Скачать для Mac' : 'Версия для Mac'}</a></Button><p>{platform === 'linux' ? 'GNOME · Arch Linux' : 'Apple Silicon · macOS 26+'}</p><div className="other-platforms"><a href={macDownload}>macOS</a><span aria-hidden="true">·</span><a href={linuxDownload}>GNOME / Arch Linux</a></div></section>}
+        {!landing && <section className="download-section" aria-label="Скачать приложение">
+          <Button asChild variant="outline">
+            <a href={download} aria-describedby={platform === 'linux' ? 'download-platform' : 'download-platform mac-preview'}>
+              <ArrowDown aria-hidden="true" data-icon="inline-start" />
+              {platform === 'linux' ? 'GNOME / Arch Linux' : platform === 'mac' ? 'Скачать для Mac' : 'Версия для Mac'}
+            </a>
+          </Button>
+          <p id="download-platform">{platform === 'linux' ? 'GNOME · Arch Linux' : 'Apple Silicon · macOS 26+ · RC5'}</p>
+          {platform !== 'linux' && <p id="mac-preview">macOS может заблокировать запуск.</p>}
+          <div className="other-platforms">
+            <a href={macDownload}>macOS</a><span aria-hidden="true">·</span><a href={linuxDownload}>GNOME / Arch Linux</a>
+          </div>
+        </section>}
         <FAQs />
       </Content>
       {!landing && <footer><a href={`${repository}/issues`}>Обратная связь ↗</a><a href={`${repository}/blob/main/LICENSE`}>MIT</a><span>Translator · 2026</span></footer>}

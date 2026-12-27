@@ -1,13 +1,13 @@
-[![Translator — перевод под курсором, из английского в русский](docs/assets/translator-banner.png)](https://github.com/gorodtx/selection-translator/releases/download/macos-v0.3.1-rc.4/Translator-0.3.1-macos-arm64.dmg)
+[![Translator — перевод под курсором, из английского в русский](docs/assets/translator-banner.png)](https://github.com/gorodtx/selection-translator/releases/download/macos-v0.3.1-rc.5/Translator-0.3.1-macos-arm64.dmg)
 
 <p align="center">
-  <a href="https://github.com/gorodtx/selection-translator/releases/download/macos-v0.3.1-rc.4/Translator-0.3.1-macos-arm64.dmg"><strong>🍎 Скачать для Mac</strong></a> ·
+  <a href="https://github.com/gorodtx/selection-translator/releases/download/macos-v0.3.1-rc.5/Translator-0.3.1-macos-arm64.dmg"><strong>🍎 Скачать для Mac</strong></a> ·
   <a href="docs/development.md"><strong>🐧 GNOME / Arch Linux</strong></a> ·
   <a href="docs/windows_bootstrap.md"><strong>Windows bootstrap</strong></a> ·
-  <a href="https://github.com/gorodtx/selection_translator_anki/issues">💬 Обратная связь</a>
+  <a href="https://github.com/gorodtx/selection-translator/issues">💬 Обратная связь</a>
 </p>
 
-<p align="center">Apple Silicon · macOS 26+ · DMG 27,40 МБ</p>
+<p align="center">Apple Silicon · macOS 26+ · <a href="https://github.com/gorodtx/selection-translator/releases/tag/macos-v0.3.1-rc.5">0.3.1 RC5 (458)</a> · DMG 42,34 МБ</p>
 
 <p align="center">
   <a href="https://developer.apple.com/documentation/swiftui"><img src="site/assets/badges/swiftui.svg" alt="SwiftUI"></a>
@@ -35,7 +35,8 @@
 
 <p align="center">
   <a href="docs/anki-memory.md">Как связать слово с образом и местом встречи</a> ·
-  <a href="docs/memory/TRY.md">Попробовать на примере</a> ·
+  <a href="https://translator.94.156.237.179.nip.io/site/#remember">Попробовать в браузере</a> ·
+  <a href="docs/memory/TRY.md">Руководство</a> ·
   <a href="docs/memory/EPIC-06-TRANSLATOR-MEMORY.md">Эпик 06</a>
 </p>
 

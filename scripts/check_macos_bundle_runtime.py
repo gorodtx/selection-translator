@@ -21,6 +21,21 @@ def object_map(value: object) -> dict[str, object]:
     return cast(dict[str, object], value)
 
 
+async def connect_backend(
+    socket: Path, process: asyncio.subprocess.Process
+) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+    """Wait for the owned daemon to accept connections on its private socket."""
+    async with asyncio.timeout(30):
+        while True:
+            if process.returncode is not None:
+                raise AssertionError(f"launcher exited early: {process.returncode}")
+            try:
+                return await asyncio.open_unix_connection(socket, limit=1024 * 1024)
+            except (FileNotFoundError, ConnectionRefusedError):
+                # bind() creates the socket file before listen() is ready.
+                await asyncio.sleep(0.1)
+
+
 async def request(
     reader: asyncio.StreamReader,
     writer: asyncio.StreamWriter,
@@ -166,16 +181,7 @@ async def check_launcher(
                     stderr=log,
                 )
                 result["pid"] = process.pid
-                async with asyncio.timeout(30):
-                    while not socket.is_socket():
-                        if process.returncode is not None:
-                            raise AssertionError(
-                                f"launcher exited early: {process.returncode}"
-                            )
-                        await asyncio.sleep(0.1)
-                reader, writer = await asyncio.open_unix_connection(
-                    str(socket), limit=1024 * 1024
-                )
+                reader, writer = await connect_backend(socket, process)
                 ping = await request(reader, writer, 1, "ping")
                 result["ping"] = ping
                 assert ping["pid"] == process.pid

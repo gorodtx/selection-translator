@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from PIL import Image
 
-from scripts.check_macos_bundle_runtime import request
+from scripts.check_macos_bundle_runtime import connect_backend, request
 
 
 async def stop(process: asyncio.subprocess.Process | None) -> None:
@@ -62,12 +62,7 @@ async def run(bundle: Path, output: Path, appearance: str) -> None:
                 daemon = await asyncio.create_subprocess_exec(
                     server, cwd=root, env=env, stdout=backend, stderr=backend
                 )
-                async with asyncio.timeout(30):
-                    while not socket.is_socket():
-                        if daemon.returncode is not None:
-                            raise SystemExit("Private daemon exited before startup")
-                        await asyncio.sleep(0.1)
-                reader, writer = await asyncio.open_unix_connection(socket)
+                reader, writer = await connect_backend(socket, daemon)
                 try:
                     ping = await request(reader, writer, 1, "ping")
                     assert ping["pid"] == daemon.pid

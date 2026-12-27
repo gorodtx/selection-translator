@@ -509,6 +509,17 @@ try {
       page.on('request', request => {
         if (new URL(request.url()).origin !== base.origin && !request.url().startsWith('blob:')) report.errors.push('External request');
       });
+      if (!live) {
+        await page.goto(new URL(path + '#remember', base).href);
+        await page.evaluate(() => document.fonts.ready);
+        await page.waitForFunction(() => {
+          const guide = document.getElementById('remember')?.getBoundingClientRect();
+          return guide && guide.top >= 0 && guide.top < innerHeight / 3;
+        });
+        const exercise = await button(page, 'Попробовать с pillow').boundingBox();
+        assert(exercise && exercise.y >= 0 && exercise.y + exercise.height <= page.viewportSize().height,
+          'The exercise button must be visible when opening a direct link');
+      }
       await page.goto(new URL(path, base).href);
       const data = live ? null : await fixture(page);
       await page.reload();
